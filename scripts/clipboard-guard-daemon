@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+
+script_dir=$(realpath -- "$(dirname -- "${BASH_SOURCE[0]}")")
+root=$(realpath -- "$script_dir/..")
+cli="$root/omarchy-clipboard-guard"
+
+if [[ ! -x $cli ]]; then
+  cli="$HOME/.local/bin/omarchy-clipboard-guard"
+fi
+
+exec "$cli" watch "$@"

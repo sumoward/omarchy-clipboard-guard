@@ -1,0 +1,13 @@
+[Unit]
+Description=Omarchy Clipboard Guard ephemeral session wipe (boot & logout)
+Documentation=https://github.com/sumoward/omarchy-clipboard-guard
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=%h/.local/bin/omarchy-clipboard-guard session-hook boot --no-clipboard
+ExecStop=%h/.local/bin/omarchy-clipboard-guard session-hook logout
+
+[Install]
+WantedBy=graphical-session.target

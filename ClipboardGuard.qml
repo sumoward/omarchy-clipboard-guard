@@ -1,0 +1,478 @@
+import QtQuick
+import QtQuick.Layouts
+import Quickshell
+import Quickshell.Io
+import qs.Commons as Commons
+import qs.Ui
+
+BarWidget {
+  id: root
+  moduleName: "sumoward.clipboard-guard"
+
+  readonly property string program: decodeURIComponent(Qt.resolvedUrl("omarchy-clipboard-guard").toString().replace(/^file:\/\//, ""))
+  readonly property string statePath: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy/clipboard-guard/state.json"
+  readonly property string configPath: (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/omarchy/clipboard-guard/config.json"
+
+  property var guardState: null
+  property bool refreshPending: false
+  property bool error: false
+  property bool popupOpen: false
+
+  readonly property bool ephemeralOn: guardState !== null && guardState.ephemeral === true
+  readonly property bool autoScrubOn: guardState !== null && guardState.auto_scrub === true
+  readonly property int ttlSeconds: guardState !== null ? guardState.ttl_seconds : 30
+  readonly property int scrubbedCount: guardState !== null ? guardState.scrubbed_count : 0
+  readonly property int purgedCount: guardState !== null ? guardState.purged_count : 0
+  readonly property int totalProtected: scrubbedCount + purgedCount
+  readonly property int historyCount: guardState !== null ? guardState.history_count : 0
+  readonly property int pendingSecrets: guardState !== null ? guardState.pending_secrets : 0
+  readonly property string protectionState: guardState !== null ? guardState.protection_state : "idle"
+
+  readonly property var ttlOptions: [
+    { label: "0s", seconds: 0 },
+    { label: "15s", seconds: 15 },
+    { label: "30s", seconds: 30 },
+    { label: "60s", seconds: 60 },
+    { label: "5m", seconds: 300 }
+  ]
+
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  function refresh() {
+    if (statusProcess.running) {
+      refreshPending = true
+    } else {
+      statusProcess.running = true
+    }
+  }
+
+  function runAction(args) {
+    if (actionProcess.running) return
+    actionProcess.command = [root.program].concat(args)
+    actionProcess.running = true
+  }
+
+  Component.onCompleted: refresh()
+
+  FileView {
+    path: root.guardState === null ? "" : root.statePath
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: root.refresh()
+  }
+
+  FileView {
+    path: root.guardState === null ? "" : root.configPath
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: root.refresh()
+  }
+
+  Timer {
+    interval: root.guardState !== null ? Math.max(2000, root.guardState.poll_interval_seconds * 1000) : 5000
+    repeat: true
+    running: root.autoScrubOn
+    onTriggered: {
+      if (!scrubProcess.running) {
+        scrubProcess.running = true
+      }
+    }
+  }
+
+  Process {
+    id: statusProcess
+    command: [root.program, "status", "--json"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        if (!text.trim()) return
+        try {
+          root.guardState = JSON.parse(text)
+          root.error = false
+        } catch (e) {
+          root.error = true
+        }
+      }
+    }
+    onExited: function(exitCode) {
+      if (exitCode !== 0) root.error = true
+      if (root.refreshPending) {
+        root.refreshPending = false
+        Qt.callLater(root.refresh)
+      }
+    }
+  }
+
+  Process {
+    id: scrubProcess
+    command: [root.program, "scrub", "--json"]
+    onExited: function(exitCode) {
+      if (exitCode === 0) root.refresh()
+    }
+  }
+
+  Process {
+    id: actionProcess
+    onExited: function(exitCode) {
+      if (exitCode === 0) root.refresh()
+      else root.error = true
+    }
+  }
+
+  WidgetButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    text: {
+      if (root.error) return "󰒃 !"
+      var icon = root.ephemeralOn ? "󰌾" : (root.autoScrubOn ? "󰒃" : "󰒄")
+      if (root.pendingSecrets > 0) return icon + " " + root.totalProtected + " · " + root.pendingSecrets
+      return root.totalProtected > 0 ? (icon + " " + root.totalProtected) : icon
+    }
+    dimmed: !root.ephemeralOn && !root.autoScrubOn
+    fixedHeight: vertical ? labelWidth + 16 : -1
+    textRotation: vertical ? 90 : 0
+    tooltipText: root.error
+      ? "Clipboard Guard could not run. Try omarchy-clipboard-guard status in a terminal."
+      : (root.guardState ? root.guardState.tooltip + "\nLeft click: panel · Right click: wipe now · Middle click: scrub now" : "Clipboard Guard is loading")
+    onPressed: function(mouseButton) {
+      if (mouseButton === Qt.RightButton) {
+        root.runAction(["purge"])
+      } else if (mouseButton === Qt.MiddleButton) {
+        root.runAction(["scrub", "--immediate"])
+      } else {
+        root.popupOpen = !root.popupOpen
+        if (root.popupOpen) root.refresh()
+      }
+    }
+  }
+
+  PopupWindow {
+    id: popup
+    visible: root.popupOpen
+    anchor.item: button
+    anchor.edges: Edges.Bottom
+    anchor.gravity: Edges.Bottom
+    implicitWidth: 320
+    implicitHeight: panelContent.implicitHeight + 28
+    color: "transparent"
+
+    Rectangle {
+      anchors.fill: parent
+      radius: Commons.Theme.radiusMedium !== undefined ? Commons.Theme.radiusMedium : 12
+      color: Commons.Color.surface || "#181a24"
+      border.width: 1
+      border.color: Commons.Color.border || "#2d3245"
+
+      ColumnLayout {
+        id: panelContent
+        anchors.fill: parent
+        anchors.margins: 14
+        spacing: 12
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: 8
+
+          Text {
+            text: root.ephemeralOn ? "󰌾" : (root.autoScrubOn ? "󰒃" : "󰒄")
+            font.pixelSize: 16
+            color: root.ephemeralOn
+              ? (Commons.Color.accent || "#7aa2f7")
+              : (root.autoScrubOn ? (Commons.Color.success || "#9ece6a") : (Commons.Color.textMuted || "#7a829e"))
+          }
+
+          Text {
+            text: "Clipboard Guard"
+            font.pixelSize: 14
+            font.bold: true
+            color: Commons.Color.text || "#e4e8f5"
+            Layout.fillWidth: true
+          }
+
+          Rectangle {
+            radius: 10
+            implicitWidth: statusBadge.implicitWidth + 14
+            implicitHeight: 22
+            color: root.ephemeralOn
+              ? (Commons.Color.accentMuted || "#25314d")
+              : (root.autoScrubOn ? (Commons.Color.successMuted || "#203326") : (Commons.Color.surfaceAlt || "#232635"))
+
+            Text {
+              id: statusBadge
+              anchors.centerIn: parent
+              text: root.ephemeralOn ? "Ephemeral" : (root.autoScrubOn ? "Protected" : "Idle")
+              font.pixelSize: 11
+              font.bold: true
+              color: root.ephemeralOn
+                ? (Commons.Color.accent || "#7aa2f7")
+                : (root.autoScrubOn ? (Commons.Color.success || "#9ece6a") : (Commons.Color.textMuted || "#9aa2be"))
+            }
+          }
+        }
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: 8
+
+          Repeater {
+            model: [
+              { label: "Scrubbed", value: String(root.scrubbedCount) },
+              { label: "Purged", value: String(root.purgedCount) },
+              { label: "History", value: String(root.historyCount) }
+            ]
+
+            Rectangle {
+              Layout.fillWidth: true
+              implicitHeight: 46
+              radius: 8
+              color: Commons.Color.surfaceAlt || "#202331"
+              border.width: 1
+              border.color: Commons.Color.borderSubtle || "#292e40"
+
+              ColumnLayout {
+                anchors.centerIn: parent
+                spacing: 2
+
+                Text {
+                  Layout.alignment: Qt.AlignHCenter
+                  text: modelData.value
+                  font.pixelSize: 15
+                  font.bold: true
+                  color: Commons.Color.text || "#e4e8f5"
+                }
+
+                Text {
+                  Layout.alignment: Qt.AlignHCenter
+                  text: modelData.label
+                  font.pixelSize: 10
+                  color: Commons.Color.textMuted || "#8a93b0"
+                }
+              }
+            }
+          }
+        }
+
+        Rectangle {
+          Layout.fillWidth: true
+          visible: root.pendingSecrets > 0
+          implicitHeight: 28
+          radius: 6
+          color: Commons.Color.warningMuted || "#3a2e1d"
+          border.width: 1
+          border.color: Commons.Color.warning || "#e0af68"
+
+          Text {
+            anchors.centerIn: parent
+            text: root.pendingSecrets + " secret(s) expiring in " + (root.guardState && root.guardState.next_scrub_in !== null ? root.guardState.next_scrub_in : root.ttlSeconds) + "s"
+            font.pixelSize: 11
+            color: Commons.Color.warning || "#e0af68"
+          }
+        }
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: 10
+
+          ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 2
+
+            Text {
+              text: "Ephemeral Mode"
+              font.pixelSize: 12
+              font.bold: true
+              color: Commons.Color.text || "#e4e8f5"
+            }
+
+            Text {
+              text: "Wipe history on lock, logout, and boot"
+              font.pixelSize: 10
+              color: Commons.Color.textMuted || "#8a93b0"
+            }
+          }
+
+          Rectangle {
+            id: ephemeralSwitch
+            implicitWidth: 42
+            implicitHeight: 22
+            radius: 11
+            color: root.ephemeralOn
+              ? (Commons.Color.accent || "#7aa2f7")
+              : (Commons.Color.surfaceAlt || "#2b3042")
+
+            Rectangle {
+              width: 16
+              height: 16
+              radius: 8
+              anchors.verticalCenter: parent.verticalCenter
+              x: root.ephemeralOn ? parent.width - width - 3 : 3
+              color: Commons.Color.onAccent || "#ffffff"
+              Behavior on x { NumberAnimation { duration: 120 } }
+            }
+
+            MouseArea {
+              anchors.fill: parent
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.runAction(["ephemeral", "toggle"])
+            }
+          }
+        }
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: 10
+
+          ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 2
+
+            Text {
+              text: "Auto-Scrub Secrets"
+              font.pixelSize: 12
+              font.bold: true
+              color: Commons.Color.text || "#e4e8f5"
+            }
+
+            Text {
+              text: "Expire API keys, PATs, JWTs, PEM & Bearer tokens"
+              font.pixelSize: 10
+              color: Commons.Color.textMuted || "#8a93b0"
+            }
+          }
+
+          Rectangle {
+            id: autoScrubSwitch
+            implicitWidth: 42
+            implicitHeight: 22
+            radius: 11
+            color: root.autoScrubOn
+              ? (Commons.Color.success || "#9ece6a")
+              : (Commons.Color.surfaceAlt || "#2b3042")
+
+            Rectangle {
+              width: 16
+              height: 16
+              radius: 8
+              anchors.verticalCenter: parent.verticalCenter
+              x: root.autoScrubOn ? parent.width - width - 3 : 3
+              color: Commons.Color.onAccent || "#ffffff"
+              Behavior on x { NumberAnimation { duration: 120 } }
+            }
+
+            MouseArea {
+              anchors.fill: parent
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.runAction(["auto-scrub", "toggle"])
+            }
+          }
+        }
+
+        ColumnLayout {
+          Layout.fillWidth: true
+          spacing: 6
+
+          Text {
+            text: "Secret TTL"
+            font.pixelSize: 11
+            font.bold: true
+            color: Commons.Color.textMuted || "#8a93b0"
+          }
+
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: 6
+
+            Repeater {
+              model: root.ttlOptions
+
+              Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: 26
+                radius: 6
+                readonly property bool selected: root.ttlSeconds === modelData.seconds
+                color: selected
+                  ? (Commons.Color.accent || "#7aa2f7")
+                  : (Commons.Color.surfaceAlt || "#202331")
+                border.width: 1
+                border.color: selected
+                  ? (Commons.Color.accent || "#7aa2f7")
+                  : (Commons.Color.borderSubtle || "#2d3245")
+
+                Text {
+                  anchors.centerIn: parent
+                  text: modelData.label
+                  font.pixelSize: 11
+                  font.bold: selected
+                  color: selected
+                    ? (Commons.Color.onAccent || "#11131c")
+                    : (Commons.Color.text || "#cfd6ea")
+                }
+
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.runAction(["set-ttl", String(modelData.seconds)])
+                }
+              }
+            }
+          }
+        }
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: 8
+
+          Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: 34
+            radius: 8
+            color: Commons.Color.surfaceAlt || "#232738"
+            border.width: 1
+            border.color: Commons.Color.border || "#32384e"
+
+            Text {
+              anchors.centerIn: parent
+              text: "Scrub Now"
+              font.pixelSize: 12
+              font.bold: true
+              color: Commons.Color.text || "#e4e8f5"
+            }
+
+            MouseArea {
+              anchors.fill: parent
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.runAction(["scrub", "--immediate"])
+            }
+          }
+
+          Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: 34
+            radius: 8
+            color: Commons.Color.danger || "#f7768e"
+
+            Text {
+              anchors.centerIn: parent
+              text: "Wipe Now"
+              font.pixelSize: 12
+              font.bold: true
+              color: Commons.Color.onDanger || "#15161e"
+            }
+
+            MouseArea {
+              anchors.fill: parent
+              cursorShape: Qt.PointingHandCursor
+              onClicked: {
+                root.runAction(["purge"])
+                root.popupOpen = false
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

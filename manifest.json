@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "sumoward.clipboard-guard",
+  "name": "Clipboard Guard",
+  "version": "1.0.0",
+  "author": "sumoward",
+  "description": "Ephemeral session-only clipboard privacy guard with secret auto-scrubbing and purge CLI.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "ClipboardGuard.qml"
+  },
+  "barWidget": {
+    "displayName": "Clipboard Guard",
+    "category": "Security",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

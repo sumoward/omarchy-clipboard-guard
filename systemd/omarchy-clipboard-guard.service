@@ -1,0 +1,15 @@
+[Unit]
+Description=Omarchy Clipboard Guard auto-scrubber
+Documentation=https://github.com/sumoward/omarchy-clipboard-guard
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/omarchy-clipboard-guard watch
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=graphical-session.target
