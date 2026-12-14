@@ -145,6 +145,13 @@ make check
 
 Runs Python unit tests, manifest and Qt 6.12 static validation, ShellCheck, and installer integration tests.
 
+## Documentation
+
+- [Wiki seed pages](wiki/Home.md), including [AI Lessons Learned](wiki/AI-Lessons-Learned.md) — to be published to the GitHub wiki
+- [Contributing](CONTRIBUTING.md)
+- [Security policy](SECURITY.md)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
