@@ -325,8 +325,11 @@ class ClipboardGuardTests(unittest.TestCase):
         self.assertEqual(status_after["last_error"], "")
 
     def test_stock_clipboard_plugin_reload_synchronizes_in_memory_history(self) -> None:
+        # Stock Omarchy 4.6.0 always stores clipboard-history.json under $HOME/.local/state/omarchy.
+        stock_history = self.home / ".local" / "state" / "omarchy" / "clipboard-history.json"
+        stock_history.parent.mkdir(parents=True, exist_ok=True)
+
         event_log = self.base / "sync-events.log"
-        # Log both wl-copy and omarchy-shell in one chronological log to verify ordering
         wl_copy = self.bin_dir / "wl-copy"
         wl_copy.write_text(
             f'#!/bin/sh\necho "wl-copy $*" >> "{event_log}"\n',
@@ -364,11 +367,11 @@ exit 1
         )
         omarchy_shell.chmod(0o755)
 
-        self.write_history([{"type": "text", "text": "cached-secret"}])
+        stock_history.write_text(json.dumps([{"type": "text", "text": "cached-secret"}]), encoding="utf-8")
         res = json.loads(self.run_cli("purge", "--json", now=9000, expect_rc=0).stdout)
         self.assertEqual(res["history_sync_status"], "reloaded")
         self.assertFalse(res["partial_wipe"])
-        self.assertEqual(self.read_history(), [])
+        self.assertEqual(json.loads(stock_history.read_text(encoding="utf-8")), [])
 
         events = event_log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(
@@ -381,23 +384,35 @@ exit 1
             ],
         )
 
-        # If omarchy-shell fails to unload omarchy.clipboard, report partial wipe and exit 1
-        self.write_history([{"type": "text", "text": "still-in-ram"}])
+        # --no-clipboard with stock omarchy.clipboard enabled reports partial wipe
+        # because startup capture would re-add the preserved active clipboard item.
+        stock_history.write_text(json.dumps([{"type": "text", "text": "active-secret"}]), encoding="utf-8")
+        res_noclip = json.loads(
+            self.run_cli("purge", "--no-clipboard", "--json", now=9000, expect_rc=1).stdout
+        )
+        self.assertEqual(res_noclip["history_sync_status"], "failed")
+        self.assertTrue(res_noclip["partial_wipe"])
+
+        # If re-enable fails, pending_stock_clipboard_restore is reconciled on next call.
+        stock_history.write_text(json.dumps([{"type": "text", "text": "still-in-ram"}]), encoding="utf-8")
         res_fail = json.loads(
             self.run_cli(
                 "purge",
                 "--json",
                 now=9001,
                 expect_rc=1,
-                env_overrides={"MOCK_SYNC_FAIL": "false"},
+                env_overrides={"MOCK_SYNC_FAIL": "true"},
             ).stdout
         )
         self.assertEqual(res_fail["history_sync_status"], "failed")
         self.assertTrue(res_fail["partial_wipe"])
-        self.assertIn("unload omarchy.clipboard", res_fail["history_sync_error"])
+        event_log.write_text("", encoding="utf-8")
+        self.run_cli("status", "--json", now=9001, expect_rc=0)
+        reconcile_events = event_log.read_text(encoding="utf-8").splitlines()
+        self.assertIn("omarchy-shell shell setPluginEnabled omarchy.clipboard true", reconcile_events)
 
         # Offline shell or disabled stock plugin succeeds without partial wipe
-        self.write_history(["offline-item"])
+        stock_history.write_text(json.dumps(["offline-item"]), encoding="utf-8")
         res_off = json.loads(
             self.run_cli(
                 "purge",
@@ -410,7 +425,7 @@ exit 1
         self.assertEqual(res_off["history_sync_status"], "shell_offline")
         self.assertFalse(res_off["partial_wipe"])
 
-        self.write_history(["disabled-item"])
+        stock_history.write_text(json.dumps(["disabled-item"]), encoding="utf-8")
         res_dis = json.loads(
             self.run_cli(
                 "purge",

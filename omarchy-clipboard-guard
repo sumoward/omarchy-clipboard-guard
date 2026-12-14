@@ -38,6 +38,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "last_action_at": 0,
     "last_partial_wipe": False,
     "last_error": "",
+    "pending_stock_clipboard_restore": False,
     "tracked_secrets": {},
 }
 
@@ -97,12 +98,16 @@ def get_paths() -> Paths:
 
     config_dir = xdg_config / "omarchy" / "clipboard-guard"
     omarchy_state_dir = xdg_state / "omarchy"
+    stock_history_file = home / ".local" / "state" / "omarchy" / "clipboard-history.json"
     history_override = os.environ.get("OMARCHY_CLIPBOARD_HISTORY")
-    history_file = (
-        Path(history_override).expanduser()
-        if history_override
-        else omarchy_state_dir / "clipboard-history.json"
-    )
+    if history_override:
+        history_file = Path(history_override).expanduser()
+    else:
+        xdg_history = omarchy_state_dir / "clipboard-history.json"
+        if xdg_history.exists() or not stock_history_file.exists():
+            history_file = xdg_history
+        else:
+            history_file = stock_history_file
     guard_state_dir = omarchy_state_dir / "clipboard-guard"
 
     return Paths(
@@ -206,6 +211,8 @@ def load_state(paths: Paths) -> dict[str, Any]:
             state["last_partial_wipe"] = raw["last_partial_wipe"]
         if isinstance(raw.get("last_error"), str):
             state["last_error"] = raw["last_error"]
+        if isinstance(raw.get("pending_stock_clipboard_restore"), bool):
+            state["pending_stock_clipboard_restore"] = raw["pending_stock_clipboard_restore"]
         if isinstance(raw.get("tracked_secrets"), dict):
             cleaned: dict[str, dict[str, Any]] = {}
             for key, val in raw["tracked_secrets"].items():
@@ -454,6 +461,21 @@ def _run_omarchy_shell(*args: str, timeout: float = 5.0) -> tuple[bool, str, str
     return res.returncode == 0, out, err
 
 
+def _stock_clipboard_history_path() -> Path:
+    """Return Omarchy 4.6.0's fixed stock clipboard history path ($HOME/.local/state/...)."""
+    return Path.home() / ".local" / "state" / "omarchy" / "clipboard-history.json"
+
+
+def _reconcile_pending_stock_clipboard_restore(paths: Paths, state: dict[str, Any]) -> None:
+    """Restore omarchy.clipboard if a previous wipe failed mid-reload."""
+    if not state.get("pending_stock_clipboard_restore", False):
+        return
+    ok, out, _ = _run_omarchy_shell("shell", "setPluginEnabled", "omarchy.clipboard", "true")
+    if ok and out in ("ok", ""):
+        state["pending_stock_clipboard_restore"] = False
+        save_state(paths, state)
+
+
 def _probe_stock_clipboard_plugin(paths: Paths) -> tuple[str, str]:
     """Check whether Omarchy's built-in omarchy.clipboard plugin is active.
 
@@ -464,8 +486,12 @@ def _probe_stock_clipboard_plugin(paths: Paths) -> tuple[str, str]:
     - "custom_history": history path is overridden away from stock Omarchy state
     - "failed": omarchy-shell responded unexpectedly
     """
-    stock_path = paths.omarchy_state_dir / "clipboard-history.json"
-    if paths.history_file != stock_path:
+    stock_path = _stock_clipboard_history_path()
+    try:
+        targets_stock = paths.history_file.resolve() == stock_path.resolve()
+    except OSError:
+        targets_stock = paths.history_file == stock_path
+    if not targets_stock:
         return "custom_history", ""
 
     shell_bin = shutil.which("omarchy-shell")
@@ -502,15 +528,40 @@ def _probe_stock_clipboard_plugin(paths: Paths) -> tuple[str, str]:
     return "plugin_disabled", ""
 
 
-def _sync_stock_clipboard_mutation(paths: Paths, mutate_fn: Any) -> tuple[Any, str, str]:
+def _wait_for_history_file_settle(history_file: Path, settle_seconds: float = 0.05) -> None:
+    """Briefly wait for any in-flight async FileView atomic write to settle after unload."""
+    if not history_file.exists():
+        return
+    try:
+        st1 = history_file.stat()
+    except OSError:
+        return
+    time.sleep(settle_seconds)
+    try:
+        st2 = history_file.stat()
+    except OSError:
+        return
+    if (st2.st_ino, st2.st_mtime_ns, st2.st_size) != (st1.st_ino, st1.st_mtime_ns, st1.st_size):
+        time.sleep(settle_seconds)
+
+
+def _sync_stock_clipboard_mutation(
+    paths: Paths,
+    state: dict[str, Any],
+    mutate_fn: Any,
+    *,
+    preserves_deleted_active_clipboard: bool = False,
+) -> tuple[Any, str, str]:
     """Execute a history/clipboard mutation synchronized with stock omarchy.clipboard.
 
     On Omarchy 4.6.0+, omarchy.clipboard loads clipboard-history.json once at
     startup and overwrites it from its in-memory history on the next copy.
-    When omarchy.clipboard is running, unload it before mutating history and
-    active clipboard, then re-enable it so its in-memory history reloads cleanly
-    from the updated file.
+    When omarchy.clipboard is running, record a pending-restore marker, unload
+    it before mutating history and active clipboard, wait for any in-flight
+    async write to settle, then re-enable it so its in-memory history reloads
+    cleanly from the updated file.
     """
+    _reconcile_pending_stock_clipboard_restore(paths, state)
     probe_state, probe_detail = _probe_stock_clipboard_plugin(paths)
     if probe_state == "failed":
         result = mutate_fn()
@@ -519,10 +570,26 @@ def _sync_stock_clipboard_mutation(paths: Paths, mutate_fn: Any) -> tuple[Any, s
         result = mutate_fn()
         return result, probe_state, ""
 
+    if preserves_deleted_active_clipboard:
+        result = mutate_fn()
+        return (
+            result,
+            "failed",
+            "cannot preserve deleted item in active clipboard while stock omarchy.clipboard is enabled "
+            "(startup capture would re-add it); clear active clipboard or disable omarchy.clipboard",
+        )
+
+    # Record pending restore BEFORE disabling so an interrupted wipe can restore
+    # omarchy.clipboard on the next run without touching user-disabled setups.
+    state["pending_stock_clipboard_restore"] = True
+    save_state(paths, state)
+
     ok_off, out_off, err_off = _run_omarchy_shell(
         "shell", "setPluginEnabled", "omarchy.clipboard", "false"
     )
     if not ok_off or out_off not in ("ok", ""):
+        # Disable acknowledgement failed or was ambiguous; attempt restore before reporting failure.
+        _reconcile_pending_stock_clipboard_restore(paths, state)
         result = mutate_fn()
         detail = err_off or out_off or "failed to unload omarchy.clipboard"
         return result, "failed", f"could not unload omarchy.clipboard before wipe: {detail}"
@@ -530,12 +597,16 @@ def _sync_stock_clipboard_mutation(paths: Paths, mutate_fn: Any) -> tuple[Any, s
     sync_status = "reloaded"
     sync_error = ""
     try:
+        _wait_for_history_file_settle(paths.history_file)
         result = mutate_fn()
     finally:
         ok_on, out_on, err_on = _run_omarchy_shell(
             "shell", "setPluginEnabled", "omarchy.clipboard", "true"
         )
-        if not ok_on or out_on not in ("ok", ""):
+        if ok_on and out_on in ("ok", ""):
+            state["pending_stock_clipboard_restore"] = False
+            save_state(paths, state)
+        else:
             detail = err_on or out_on or "failed to reload omarchy.clipboard"
             sync_status = "failed"
             sync_error = f"could not reload omarchy.clipboard after wipe: {detail}"
@@ -635,7 +706,12 @@ def do_purge(
         clipboard_cleared,
         clear_status,
         clear_error,
-    ), sync_status, sync_error = _sync_stock_clipboard_mutation(paths, _mutate)
+    ), sync_status, sync_error = _sync_stock_clipboard_mutation(
+        paths,
+        state,
+        _mutate,
+        preserves_deleted_active_clipboard=not should_clear,
+    )
 
     ts = now_ts()
     state["purged_count"] = int(state.get("purged_count", 0)) + max(
@@ -728,7 +804,12 @@ def do_purge_last(
         clipboard_cleared,
         clear_status,
         clear_error,
-    ), sync_status, sync_error = _sync_stock_clipboard_mutation(paths, _mutate)
+    ), sync_status, sync_error = _sync_stock_clipboard_mutation(
+        paths,
+        state,
+        _mutate,
+        preserves_deleted_active_clipboard=not should_clear,
+    )
 
     removed_fps = {entry_fingerprint(e) for e in removed}
     tracked = state.get("tracked_secrets", {})
@@ -813,6 +894,13 @@ def do_purge_matching(
         )
         return removed, kept, removed_images, clipboard_cleared, clear_status, clear_error
 
+    initial_removed_first = bool(initial_entries) and any(
+        regex.search(t) for t in extract_texts(initial_entries[0])
+    )
+    preserves_deleted_top = initial_removed_first and not (
+        clear_clipboard and bool(cfg.get("clear_active_clipboard", True))
+    )
+
     (
         removed,
         kept,
@@ -820,7 +908,12 @@ def do_purge_matching(
         clipboard_cleared,
         clear_status,
         clear_error,
-    ), sync_status, sync_error = _sync_stock_clipboard_mutation(paths, _mutate)
+    ), sync_status, sync_error = _sync_stock_clipboard_mutation(
+        paths,
+        state,
+        _mutate,
+        preserves_deleted_active_clipboard=preserves_deleted_top,
+    )
 
     tracked = state.get("tracked_secrets", {})
     for entry in removed:
@@ -907,7 +1000,7 @@ def do_scrub(
     ts = now_ts()
     ttl = 0 if immediate else int(cfg.get("ttl_seconds", 30))
     initial_entries, _, _, _ = read_history(paths)
-    kept, removed, matched_patterns, tracked, _ = _plan_scrub(
+    kept, removed, matched_patterns, tracked, initial_removed_first = _plan_scrub(
         initial_entries, state.get("tracked_secrets", {}), ts=ts, ttl=ttl
     )
 
@@ -953,6 +1046,10 @@ def do_scrub(
             clear_error,
         )
 
+    preserves_deleted_top = initial_removed_first and not (
+        clear_clipboard and bool(cfg.get("clear_active_clipboard", True))
+    )
+
     (
         kept,
         removed,
@@ -962,7 +1059,12 @@ def do_scrub(
         clipboard_cleared,
         clear_status,
         clear_error,
-    ), sync_status, sync_error = _sync_stock_clipboard_mutation(paths, _mutate)
+    ), sync_status, sync_error = _sync_stock_clipboard_mutation(
+        paths,
+        state,
+        _mutate,
+        preserves_deleted_active_clipboard=preserves_deleted_top,
+    )
 
     state["tracked_secrets"] = tracked
     if removed:
@@ -1214,6 +1316,7 @@ def main(argv: list[str] | None = None) -> int:
             save_state(paths, state)
 
         if command == "status":
+            _reconcile_pending_stock_clipboard_restore(paths, state)
             status = compute_status(paths, cfg, state)
             emit(
                 status,
