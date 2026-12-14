@@ -575,10 +575,9 @@ def recover_stock_clipboard(paths: Paths) -> tuple[bool, str]:
     if rc != 0 or out != "ok":
         return False, f"omarchy-shell unavailable: {out or f'exit status {rc}'}"
 
-    if stock_clipboard_probe() in ("true", "false"):
-        clear_clipboard_recovery(paths)
-        return True, ""
-
+    # Explicitly confirm the stored enable state via setPluginEnabled true rather
+    # than trusting a live probe alone: a timed-out or failed disable IPC can
+    # leave the stored flag false while the live plugin has not finished unloading.
     plugin_id = rec["plugin_id"]
     rc, out = omarchy_shell("shell", "setPluginEnabled", plugin_id, "true")
     if rc != 0 or out != "ok":
@@ -601,8 +600,9 @@ def with_stock_clipboard_reloaded(paths: Paths, mutate: Any) -> tuple[Any, str, 
         save_clipboard_recovery(paths, STOCK_CLIPBOARD_ID)
         rc, out = omarchy_shell("shell", "setPluginEnabled", STOCK_CLIPBOARD_ID, "false")
         if rc != 0 or out != "ok":
-            if stock_clipboard_probe() in ("true", "false"):
-                clear_clipboard_recovery(paths)
+            # Retain the recovery journal even if the live plugin still answers a
+            # probe: an ambiguous/timed-out disable may have updated stored state
+            # and unload asynchronously.
             return (
                 mutate(),
                 "failed",
