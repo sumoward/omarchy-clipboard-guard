@@ -44,12 +44,16 @@ if args == ["shell", "ping"]:
 if args[:2] == ["shell", "setPluginEnabled"] and args[2] == "omarchy.clipboard":
     if args[3] == "false":
         if sim.get("fail_unload"):
+            if sim.get("delayed_disable"):
+                sim["stored_enabled"] = False
             reply("unknown")
+        sim["stored_enabled"] = False
         sim["loaded"] = False
         sim["unloads"] = sim.get("unloads", 0) + 1
         reply("ok")
     if sim.get("fail_reload"):
         reply("unknown")
+    sim["stored_enabled"] = True
     sim["loaded"] = True
     sim["memory"] = json.loads(history_path.read_text()) if history_path.exists() else []
     reply("ok")
@@ -459,6 +463,57 @@ class PartialWipeTests(unittest.TestCase):
         self.assertTrue(self.sim()["loaded"])
         self.assertEqual(self.sim()["memory"], ["keep"])
         self.assertFalse(self.recovery_file().exists())
+
+    def test_ambiguous_unload_failure_retains_recovery_journal_for_delayed_disable(self) -> None:
+        self.write_history(["token=abc", "keep"])
+        self.install_shell(memory=["token=abc", "keep"], fail_unload=True)
+        sim = self.sim()
+        sim["stored_enabled"] = True
+        sim["delayed_disable"] = True
+        self.sim_file.write_text(json.dumps(sim), encoding="utf-8")
+
+        # Disable IPC fails/times out after persisting stored_enabled=False,
+        # while the live plugin still answers probes for the moment.
+        res = self.run_json("purge-matching", "token=", expect_rc=EXIT_PARTIAL)
+        self.assertEqual(res["live_sync_status"], "failed")
+        self.assertTrue(self.sim()["loaded"])
+        self.assertFalse(self.sim()["stored_enabled"])
+        self.assertTrue(
+            self.recovery_file().is_file(),
+            "recovery journal must be retained after ambiguous disable failure even if live probe responds",
+        )
+
+        # Even if the plugin unloads asynchronously afterward, the next run
+        # restores stored_enabled=True and reloads the plugin before clearing the journal.
+        sim = self.sim()
+        sim["loaded"] = False
+        sim["fail_unload"] = False
+        self.sim_file.write_text(json.dumps(sim), encoding="utf-8")
+
+        st = self.status()
+        self.assertFalse(st["clipboard_restore_pending"])
+        self.assertFalse(self.recovery_file().exists())
+        self.assertTrue(self.sim()["stored_enabled"])
+        self.assertTrue(self.sim()["loaded"])
+        self.assertEqual(self.sim()["memory"], ["keep"])
+
+    def test_recovery_confirms_stored_enable_even_while_live_probe_still_responds(self) -> None:
+        self.write_history(["keep"])
+        self.install_shell(loaded=True, memory=["keep"])
+        sim = self.sim()
+        sim["stored_enabled"] = False
+        self.sim_file.write_text(json.dumps(sim), encoding="utf-8")
+        self.recovery_file().parent.mkdir(parents=True, exist_ok=True)
+        self.recovery_file().write_text(
+            json.dumps({"plugin_id": "omarchy.clipboard", "prior_enabled": True, "disabled_at": 1}),
+            encoding="utf-8",
+        )
+
+        st = self.status()
+        self.assertFalse(st["clipboard_restore_pending"])
+        self.assertFalse(self.recovery_file().exists())
+        self.assertTrue(self.sim()["stored_enabled"])
+        self.assertIn("shell setPluginEnabled omarchy.clipboard true", self.shell_calls())
 
     def test_already_disabled_stock_plugin_is_not_re_enabled(self) -> None:
         self.write_history(["token=abc", "keep"])
