@@ -57,6 +57,30 @@ class StaticValidationTests(unittest.TestCase):
                 f"{qml.name} must not invoke 'sh -c' / 'bash -c'; pass argv arrays to Process",
             )
 
+    def test_qml_surfaces_partial_wipes(self) -> None:
+        qml = (ROOT / "ClipboardGuard.qml").read_text(encoding="utf-8")
+        cli = (ROOT / "omarchy-clipboard-guard").read_text(encoding="utf-8")
+        cli_code = re.search(r"^EXIT_PARTIAL = (\d+)$", cli, re.MULTILINE)
+        qml_code = re.search(r"readonly property int exitPartial: (\d+)", qml)
+        self.assertIsNotNone(cli_code)
+        self.assertIsNotNone(qml_code)
+        self.assertEqual(cli_code.group(1), qml_code.group(1), "QML and CLI partial-wipe exit codes differ")
+
+        # Both wipe processes read the CLI's JSON errors on a partial exit.
+        for process_id, collector_id in (("scrubProcess", "scrubOutput"), ("actionProcess", "actionOutput")):
+            block = qml.split(f"id: {process_id}", 1)[1].split("Process {", 1)[0]
+            self.assertIn(f"StdioCollector {{ id: {collector_id} }}", block)
+            self.assertIn(f"{collector_id}.text", block)
+        self.assertIn("exitCode === root.exitPartial", qml)
+        self.assertIn("last_partial_wipe", qml)
+        self.assertNotIn("if (exitCode === 0) root.refresh()", qml)
+
+        # The bar icon, tooltip and popup banner all show the warning.
+        self.assertIn('if (root.partialWipe) return icon + " !"', qml)
+        self.assertIn('"Partial wipe: " + root.partialWipeDetail', qml)
+        banner = qml.split("id: partialWipeBanner", 1)[1].split("Rectangle {", 1)[0]
+        self.assertIn("visible: root.partialWipe", banner)
+
     def test_python_cli_no_shell_true(self) -> None:
         cli_text = (ROOT / "omarchy-clipboard-guard").read_text(encoding="utf-8")
         self.assertNotIn("shell=True", cli_text)

@@ -17,6 +17,10 @@ BarWidget {
   property bool refreshPending: false
   property bool error: false
   property bool popupOpen: false
+  // The CLI exits with this status when a wipe left the active clipboard or the
+  // running Omarchy clipboard history untouched.
+  readonly property int exitPartial: 3
+  property string partialWipeText: ""
 
   readonly property bool ephemeralOn: guardState !== null && guardState.ephemeral === true
   readonly property bool autoScrubOn: guardState !== null && guardState.auto_scrub === true
@@ -27,6 +31,10 @@ BarWidget {
   readonly property int historyCount: guardState !== null ? guardState.history_count : 0
   readonly property int pendingSecrets: guardState !== null ? guardState.pending_secrets : 0
   readonly property string protectionState: guardState !== null ? guardState.protection_state : "idle"
+  readonly property bool partialWipe: root.partialWipeText !== "" || (guardState !== null && guardState.last_partial_wipe === true)
+  readonly property string partialWipeDetail: root.partialWipeText !== ""
+    ? root.partialWipeText
+    : (guardState !== null && guardState.last_error ? guardState.last_error : "")
 
   readonly property var ttlOptions: [
     { label: "0s", seconds: 0 },
@@ -45,6 +53,25 @@ BarWidget {
     } else {
       statusProcess.running = true
     }
+  }
+
+  function wipeErrors(text) {
+    try {
+      var result = JSON.parse(String(text || "").trim())
+      if (result && Array.isArray(result.errors) && result.errors.length > 0) return result.errors.join("; ")
+    } catch (e) {}
+    return "active clipboard or running clipboard history was not cleared"
+  }
+
+  function handleWipeExit(exitCode, output) {
+    if (exitCode === root.exitPartial) {
+      root.partialWipeText = root.wipeErrors(output)
+    } else if (exitCode === 0) {
+      root.partialWipeText = ""
+    } else {
+      root.error = true
+    }
+    root.refresh()
   }
 
   function runAction(args) {
@@ -108,16 +135,18 @@ BarWidget {
   Process {
     id: scrubProcess
     command: [root.program, "scrub", "--json"]
+    stdout: StdioCollector { id: scrubOutput }
     onExited: function(exitCode) {
-      if (exitCode === 0) root.refresh()
+      if (exitCode === root.exitPartial) root.partialWipeText = root.wipeErrors(scrubOutput.text)
+      root.refresh()
     }
   }
 
   Process {
     id: actionProcess
+    stdout: StdioCollector { id: actionOutput }
     onExited: function(exitCode) {
-      if (exitCode === 0) root.refresh()
-      else root.error = true
+      root.handleWipeExit(exitCode, actionOutput.text)
     }
   }
 
@@ -128,15 +157,18 @@ BarWidget {
     text: {
       if (root.error) return "󰒃 !"
       var icon = root.ephemeralOn ? "󰌾" : (root.autoScrubOn ? "󰒃" : "󰒄")
+      if (root.partialWipe) return icon + " !"
       if (root.pendingSecrets > 0) return icon + " " + root.totalProtected + " · " + root.pendingSecrets
       return root.totalProtected > 0 ? (icon + " " + root.totalProtected) : icon
     }
-    dimmed: !root.ephemeralOn && !root.autoScrubOn
+    dimmed: !root.ephemeralOn && !root.autoScrubOn && !root.partialWipe
     fixedHeight: vertical ? labelWidth + 16 : -1
     textRotation: vertical ? 90 : 0
     tooltipText: root.error
       ? "Clipboard Guard could not run. Try omarchy-clipboard-guard status in a terminal."
-      : (root.guardState ? root.guardState.tooltip + "\nLeft click: panel · Right click: wipe now · Middle click: scrub now" : "Clipboard Guard is loading")
+      : (root.partialWipe
+          ? "Partial wipe: " + root.partialWipeDetail + "\nRight click to retry the wipe."
+          : (root.guardState ? root.guardState.tooltip + "\nLeft click: panel · Right click: wipe now · Middle click: scrub now" : "Clipboard Guard is loading"))
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
         root.runAction(["purge"])
@@ -252,6 +284,27 @@ BarWidget {
                 }
               }
             }
+          }
+        }
+
+        Rectangle {
+          id: partialWipeBanner
+          Layout.fillWidth: true
+          visible: root.partialWipe
+          implicitHeight: partialWipeLabel.implicitHeight + 12
+          radius: 6
+          color: Commons.Color.errorMuted || "#3a1d24"
+          border.width: 1
+          border.color: Commons.Color.error || "#f7768e"
+
+          Text {
+            id: partialWipeLabel
+            anchors.fill: parent
+            anchors.margins: 6
+            wrapMode: Text.Wrap
+            text: "Partial wipe: " + root.partialWipeDetail
+            font.pixelSize: 11
+            color: Commons.Color.error || "#f7768e"
           }
         }
 

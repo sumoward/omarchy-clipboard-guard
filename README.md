@@ -60,6 +60,10 @@ Or run `./uninstall.sh` from a local checkout to remove both the plugin and the 
 | `omarchy-clipboard-guard session-hook <lock\|logout\|boot>` | Wipe clipboard if Ephemeral Mode is enabled (use `--force` to always wipe) |
 | `omarchy-clipboard-guard watch [--interval N]` | Run the background auto-scrub guard loop |
 
+Wipe commands (`purge`, `purge-last`, `purge-matching`, `scrub`, `session-hook`, `watch --once`) report `active_clipboard_status` (`cleared`, `skipped` for `--no-clipboard` / `clear_active_clipboard: false` / nothing to clear, or `failed` with `active_clipboard_error`) and `live_sync_status` for Omarchy's running clipboard (`synced`, `shell_not_running`, `plugin_not_loaded`, `not_needed`, `not_applicable` for a custom history file, or `failed` with `live_sync_error`). A failed clear or sync makes the result `partial: true` / `ok: false`, exits with status `3`, and shows a partial-wipe warning in the bar widget.
+
+Omarchy's stock clipboard keeps its history in memory and rewrites `clipboard-history.json` on every copy, so editing the file alone is not enough while `omarchy-shell` runs. A full wipe calls `omarchy-shell shell call omarchy.clipboard confirmClearHistory`; selective removals unload `omarchy.clipboard` with `omarchy-shell shell setPluginEnabled`, rewrite the file, then load it again and verify it came back.
+
 ### Password Manager Integration Example
 
 ```sh
@@ -110,7 +114,7 @@ Trigger an ephemeral wipe automatically whenever the screen locks or the machine
 
 ```ini
 general {
-    lock_cmd = ~/.local/bin/omarchy-clipboard-guard session-hook lock && pidof hyprlock || hyprlock
+    lock_cmd = ~/.local/bin/omarchy-clipboard-guard session-hook lock; pidof hyprlock || hyprlock
     before_sleep_cmd = ~/.local/bin/omarchy-clipboard-guard session-hook lock
 }
 ```
