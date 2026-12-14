@@ -193,10 +193,10 @@ BarWidget {
 
     Rectangle {
       anchors.fill: parent
-      radius: Commons.Theme.radiusMedium !== undefined ? Commons.Theme.radiusMedium : 12
-      color: Commons.Color.surface || "#181a24"
+      radius: Commons.Style.cornerRadius > 0 ? Commons.Style.cornerRadius : 12
+      color: Commons.Color.popups.background || "#181a24"
       border.width: 1
-      border.color: Commons.Color.border || "#2d3245"
+      border.color: Commons.Style.normalBorderColor || "#2d3245"
 
       ColumnLayout {
         id: panelContent
@@ -213,14 +213,14 @@ BarWidget {
             font.pixelSize: 16
             color: root.ephemeralOn
               ? (Commons.Color.accent || "#7aa2f7")
-              : (root.autoScrubOn ? (Commons.Color.success || "#9ece6a") : (Commons.Color.textMuted || "#7a829e"))
+              : (root.autoScrubOn ? (Commons.Color.accent || "#9ece6a") : (Commons.Color.muted || "#7a829e"))
           }
 
           Text {
             text: "Clipboard Guard"
             font.pixelSize: 14
             font.bold: true
-            color: Commons.Color.text || "#e4e8f5"
+            color: Commons.Color.foreground || "#e4e8f5"
             Layout.fillWidth: true
           }
 
@@ -229,8 +229,8 @@ BarWidget {
             implicitWidth: statusBadge.implicitWidth + 14
             implicitHeight: 22
             color: root.ephemeralOn
-              ? (Commons.Color.accentMuted || "#25314d")
-              : (root.autoScrubOn ? (Commons.Color.successMuted || "#203326") : (Commons.Color.surfaceAlt || "#232635"))
+              ? (Commons.Style.selectedAccentFill || "#25314d")
+              : (root.autoScrubOn ? (Commons.Style.selectedAccentFill || "#203326") : (Commons.Style.normalFill || "#232635"))
 
             Text {
               id: statusBadge
@@ -240,7 +240,7 @@ BarWidget {
               font.bold: true
               color: root.ephemeralOn
                 ? (Commons.Color.accent || "#7aa2f7")
-                : (root.autoScrubOn ? (Commons.Color.success || "#9ece6a") : (Commons.Color.textMuted || "#9aa2be"))
+                : (root.autoScrubOn ? (Commons.Color.accent || "#9ece6a") : (Commons.Color.muted || "#9aa2be"))
             }
           }
         }
@@ -260,9 +260,9 @@ BarWidget {
               Layout.fillWidth: true
               implicitHeight: 46
               radius: 8
-              color: Commons.Color.surfaceAlt || "#202331"
+              color: Commons.Style.normalFill || "#202331"
               border.width: 1
-              border.color: Commons.Color.borderSubtle || "#292e40"
+              border.color: Commons.Style.normalBorderColor || "#292e40"
 
               ColumnLayout {
                 anchors.centerIn: parent
@@ -273,14 +273,14 @@ BarWidget {
                   text: modelData.value
                   font.pixelSize: 15
                   font.bold: true
-                  color: Commons.Color.text || "#e4e8f5"
+                  color: Commons.Color.foreground || "#e4e8f5"
                 }
 
                 Text {
                   Layout.alignment: Qt.AlignHCenter
                   text: modelData.label
                   font.pixelSize: 10
-                  color: Commons.Color.textMuted || "#8a93b0"
+                  color: Commons.Color.muted || "#8a93b0"
                 }
               }
             }
@@ -293,9 +293,9 @@ BarWidget {
           visible: root.partialWipe
           implicitHeight: partialWipeLabel.implicitHeight + 12
           radius: 6
-          color: Commons.Color.errorMuted || "#3a1d24"
+          color: Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.18) || "#3a1d24"
           border.width: 1
-          border.color: Commons.Color.error || "#f7768e"
+          border.color: Commons.Color.urgent || "#f7768e"
 
           Text {
             id: partialWipeLabel
@@ -304,7 +304,7 @@ BarWidget {
             wrapMode: Text.Wrap
             text: "Partial wipe: " + root.partialWipeDetail
             font.pixelSize: 11
-            color: Commons.Color.error || "#f7768e"
+            color: Commons.Color.urgent || "#f7768e"
           }
         }
 
@@ -313,7 +313,7 @@ BarWidget {
           visible: root.pendingSecrets > 0
           implicitHeight: 28
           radius: 6
-          color: Commons.Color.warningMuted || "#3a2e1d"
+          color: Qt.rgba(Commons.Color.warning.r, Commons.Color.warning.g, Commons.Color.warning.b, 0.18) || "#3a2e1d"
           border.width: 1
           border.color: Commons.Color.warning || "#e0af68"
 
@@ -337,13 +337,13 @@ BarWidget {
               text: "Ephemeral Mode"
               font.pixelSize: 12
               font.bold: true
-              color: Commons.Color.text || "#e4e8f5"
+              color: Commons.Color.foreground || "#e4e8f5"
             }
 
             Text {
               text: "Wipe history on lock, logout, and boot"
               font.pixelSize: 10
-              color: Commons.Color.textMuted || "#8a93b0"
+              color: Commons.Color.muted || "#8a93b0"
             }
           }
 
@@ -354,7 +354,7 @@ BarWidget {
             radius: 11
             color: root.ephemeralOn
               ? (Commons.Color.accent || "#7aa2f7")
-              : (Commons.Color.surfaceAlt || "#2b3042")
+              : (Commons.Style.normalFill || "#2b3042")
 
             Rectangle {
               width: 16
@@ -362,7 +362,7 @@ BarWidget {
               radius: 8
               anchors.verticalCenter: parent.verticalCenter
               x: root.ephemeralOn ? parent.width - width - 3 : 3
-              color: Commons.Color.onAccent || "#ffffff"
+              color: Commons.Color.background || "#ffffff"
               Behavior on x { NumberAnimation { duration: 120 } }
             }
 
@@ -386,13 +386,13 @@ BarWidget {
               text: "Auto-Scrub Secrets"
               font.pixelSize: 12
               font.bold: true
-              color: Commons.Color.text || "#e4e8f5"
+              color: Commons.Color.foreground || "#e4e8f5"
             }
 
             Text {
               text: "Expire API keys, PATs, JWTs, PEM & Bearer tokens"
               font.pixelSize: 10
-              color: Commons.Color.textMuted || "#8a93b0"
+              color: Commons.Color.muted || "#8a93b0"
             }
           }
 
@@ -402,8 +402,8 @@ BarWidget {
             implicitHeight: 22
             radius: 11
             color: root.autoScrubOn
-              ? (Commons.Color.success || "#9ece6a")
-              : (Commons.Color.surfaceAlt || "#2b3042")
+              ? (Commons.Color.accent || "#9ece6a")
+              : (Commons.Style.normalFill || "#2b3042")
 
             Rectangle {
               width: 16
@@ -411,7 +411,7 @@ BarWidget {
               radius: 8
               anchors.verticalCenter: parent.verticalCenter
               x: root.autoScrubOn ? parent.width - width - 3 : 3
-              color: Commons.Color.onAccent || "#ffffff"
+              color: Commons.Color.background || "#ffffff"
               Behavior on x { NumberAnimation { duration: 120 } }
             }
 
@@ -431,7 +431,7 @@ BarWidget {
             text: "Secret TTL"
             font.pixelSize: 11
             font.bold: true
-            color: Commons.Color.textMuted || "#8a93b0"
+            color: Commons.Color.muted || "#8a93b0"
           }
 
           RowLayout {
@@ -448,11 +448,11 @@ BarWidget {
                 readonly property bool selected: root.ttlSeconds === modelData.seconds
                 color: selected
                   ? (Commons.Color.accent || "#7aa2f7")
-                  : (Commons.Color.surfaceAlt || "#202331")
+                  : (Commons.Style.normalFill || "#202331")
                 border.width: 1
                 border.color: selected
                   ? (Commons.Color.accent || "#7aa2f7")
-                  : (Commons.Color.borderSubtle || "#2d3245")
+                  : (Commons.Style.normalBorderColor || "#2d3245")
 
                 Text {
                   anchors.centerIn: parent
@@ -460,8 +460,8 @@ BarWidget {
                   font.pixelSize: 11
                   font.bold: selected
                   color: selected
-                    ? (Commons.Color.onAccent || "#11131c")
-                    : (Commons.Color.text || "#cfd6ea")
+                    ? (Commons.Color.background || "#11131c")
+                    : (Commons.Color.foreground || "#cfd6ea")
                 }
 
                 MouseArea {
@@ -482,16 +482,16 @@ BarWidget {
             Layout.fillWidth: true
             implicitHeight: 34
             radius: 8
-            color: Commons.Color.surfaceAlt || "#232738"
+            color: Commons.Style.normalFill || "#232738"
             border.width: 1
-            border.color: Commons.Color.border || "#32384e"
+            border.color: Commons.Style.normalBorderColor || "#32384e"
 
             Text {
               anchors.centerIn: parent
               text: "Scrub Now"
               font.pixelSize: 12
               font.bold: true
-              color: Commons.Color.text || "#e4e8f5"
+              color: Commons.Color.foreground || "#e4e8f5"
             }
 
             MouseArea {
@@ -505,14 +505,14 @@ BarWidget {
             Layout.fillWidth: true
             implicitHeight: 34
             radius: 8
-            color: Commons.Color.danger || "#f7768e"
+            color: Commons.Color.urgent || "#f7768e"
 
             Text {
               anchors.centerIn: parent
               text: "Wipe Now"
               font.pixelSize: 12
               font.bold: true
-              color: Commons.Color.onDanger || "#15161e"
+              color: Commons.Color.background || "#15161e"
             }
 
             MouseArea {
