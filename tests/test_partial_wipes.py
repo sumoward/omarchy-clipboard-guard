@@ -404,6 +404,71 @@ class PartialWipeTests(unittest.TestCase):
         self.assertEqual(self.sim()["memory"], ["stock"])
         self.assertEqual(self.shell_calls(), [])
 
+    # --- Finding 3: recoverable stock Clipboard plugin enable state -----------
+
+    def recovery_file(self) -> Path:
+        return self.omarchy_state / "clipboard-guard" / "clipboard-restore.json"
+
+    def test_successful_selective_purge_clears_recovery_record(self) -> None:
+        self.write_history(["token=abc", "keep"])
+        self.install_shell(memory=["token=abc", "keep"])
+        res = self.run_json("purge-matching", "token=")
+        self.assertEqual(res["live_sync_status"], "synced")
+        self.assertFalse(self.recovery_file().exists())
+        self.assertFalse(self.status()["clipboard_restore_pending"])
+
+    def test_failed_reload_preserves_recovery_record_and_restores_on_next_run(self) -> None:
+        self.write_history(["token=abc", "keep"])
+        self.install_shell(memory=["token=abc", "keep"], fail_reload=True)
+        res = self.run_json("purge-matching", "token=", expect_rc=EXIT_PARTIAL)
+        self.assertEqual(res["live_sync_status"], "failed")
+        self.assertFalse(self.sim()["loaded"])
+        self.assertTrue(self.recovery_file().is_file())
+        rec = json.loads(self.recovery_file().read_text(encoding="utf-8"))
+        self.assertEqual(rec["plugin_id"], "omarchy.clipboard")
+        self.assertTrue(rec["prior_enabled"])
+
+        # While omarchy-shell is down, recovery stays pending and does not drop the record.
+        sim = self.sim()
+        sim["running"] = False
+        sim["fail_reload"] = False
+        self.sim_file.write_text(json.dumps(sim), encoding="utf-8")
+        st = self.status()
+        self.assertTrue(st["clipboard_restore_pending"])
+        self.assertTrue(self.recovery_file().is_file())
+
+        # Once omarchy-shell comes back, a later run restores omarchy.clipboard and clears the record.
+        sim["running"] = True
+        self.sim_file.write_text(json.dumps(sim), encoding="utf-8")
+        st = self.status()
+        self.assertFalse(st["clipboard_restore_pending"])
+        self.assertFalse(self.recovery_file().exists())
+        self.assertTrue(self.sim()["loaded"])
+        self.assertEqual(self.sim()["memory"], ["keep"])
+
+    def test_watch_once_recovers_after_abrupt_exit_even_when_auto_scrub_off(self) -> None:
+        self.write_config(auto_scrub=False)
+        self.write_history(["keep"])
+        self.install_shell(loaded=False, memory=["stale"])
+        self.recovery_file().parent.mkdir(parents=True, exist_ok=True)
+        self.recovery_file().write_text(
+            json.dumps({"plugin_id": "omarchy.clipboard", "prior_enabled": True, "disabled_at": 1}),
+            encoding="utf-8",
+        )
+        self.run_cli("watch", "--once")
+        self.assertTrue(self.sim()["loaded"])
+        self.assertEqual(self.sim()["memory"], ["keep"])
+        self.assertFalse(self.recovery_file().exists())
+
+    def test_already_disabled_stock_plugin_is_not_re_enabled(self) -> None:
+        self.write_history(["token=abc", "keep"])
+        self.install_shell(loaded=False, memory=[])
+        res = self.run_json("purge-matching", "token=")
+        self.assertEqual(res["live_sync_status"], "plugin_not_loaded")
+        self.assertFalse(self.sim()["loaded"])
+        self.assertFalse(self.recovery_file().exists())
+        self.assertNotIn("shell setPluginEnabled omarchy.clipboard true", self.shell_calls())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -89,6 +89,7 @@ class Paths:
     guard_state_dir: Path
     state_file: Path
     lock_file: Path
+    recovery_file: Path
 
 
 def get_paths() -> Paths:
@@ -114,6 +115,7 @@ def get_paths() -> Paths:
         guard_state_dir=guard_state_dir,
         state_file=guard_state_dir / "state.json",
         lock_file=guard_state_dir / "guard.lock",
+        recovery_file=guard_state_dir / "clipboard-restore.json",
     )
 
 
@@ -526,11 +528,81 @@ class _DeferredSignals:
             os.kill(os.getpid(), signum)
 
 
-def with_stock_clipboard_reloaded(mutate: Any) -> tuple[Any, str, str]:
-    """Unload omarchy.clipboard, apply the mutation, then load it fresh from disk."""
+def save_clipboard_recovery(paths: Paths, plugin_id: str = STOCK_CLIPBOARD_ID) -> None:
+    atomic_write_json(
+        paths.recovery_file,
+        {
+            "plugin_id": plugin_id,
+            "prior_enabled": True,
+            "disabled_at": now_ts(),
+        },
+    )
+
+
+def load_clipboard_recovery(paths: Paths) -> dict[str, Any] | None:
+    if not paths.recovery_file.is_file():
+        return None
+    raw = load_json_file(paths.recovery_file, None)
+    if isinstance(raw, dict):
+        plugin_id = raw.get("plugin_id")
+        prior_enabled = raw.get("prior_enabled", True)
+        return {
+            "plugin_id": plugin_id if isinstance(plugin_id, str) and plugin_id else STOCK_CLIPBOARD_ID,
+            "prior_enabled": bool(prior_enabled),
+        }
+    return {"plugin_id": STOCK_CLIPBOARD_ID, "prior_enabled": True}
+
+
+def clear_clipboard_recovery(paths: Paths) -> None:
+    try:
+        paths.recovery_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def recover_stock_clipboard(paths: Paths) -> tuple[bool, str]:
+    """Restore omarchy.clipboard if an earlier selective cleanup left it disabled."""
+    rec = load_clipboard_recovery(paths)
+    if rec is None:
+        return True, ""
+    if not rec["prior_enabled"]:
+        clear_clipboard_recovery(paths)
+        return True, ""
+    if shutil.which("omarchy-shell") is None:
+        return False, "omarchy-shell not found"
+
+    rc, out = omarchy_shell("shell", "ping")
+    if rc != 0 or out != "ok":
+        return False, f"omarchy-shell unavailable: {out or f'exit status {rc}'}"
+
+    if stock_clipboard_probe() in ("true", "false"):
+        clear_clipboard_recovery(paths)
+        return True, ""
+
+    plugin_id = rec["plugin_id"]
+    rc, out = omarchy_shell("shell", "setPluginEnabled", plugin_id, "true")
+    if rc != 0 or out != "ok":
+        return False, f"could not restore {plugin_id}: {out or f'exit status {rc}'}"
+    if not wait_for_probe(("true", "false")):
+        return False, f"{plugin_id} did not come back after restore"
+
+    clear_clipboard_recovery(paths)
+    return True, ""
+
+
+def with_stock_clipboard_reloaded(paths: Paths, mutate: Any) -> tuple[Any, str, str]:
+    """Unload omarchy.clipboard, apply the mutation, then load it fresh from disk.
+
+    A durable recovery record is written before disabling the plugin and cleared
+    only once the plugin is confirmed loaded again, so an abrupt exit or failed
+    IPC call can be recovered on a later run.
+    """
     with _DeferredSignals():
+        save_clipboard_recovery(paths, STOCK_CLIPBOARD_ID)
         rc, out = omarchy_shell("shell", "setPluginEnabled", STOCK_CLIPBOARD_ID, "false")
         if rc != 0 or out != "ok":
+            if stock_clipboard_probe() in ("true", "false"):
+                clear_clipboard_recovery(paths)
             return (
                 mutate(),
                 "failed",
@@ -547,6 +619,8 @@ def with_stock_clipboard_reloaded(mutate: Any) -> tuple[Any, str, str]:
                 error = error or f"could not reload {STOCK_CLIPBOARD_ID}: {out or f'exit status {rc}'}"
             elif not wait_for_probe(("true", "false")):
                 error = error or f"{STOCK_CLIPBOARD_ID} did not come back after setPluginEnabled true"
+            else:
+                clear_clipboard_recovery(paths)
     return result, ("failed" if error else "synced"), error
 
 
@@ -582,7 +656,7 @@ def apply_selective_removal(
 
     live_status, live_error = probe_live_clipboard(paths)
     if live_status == "loaded":
-        (plan, clip), live_status, live_error = with_stock_clipboard_reloaded(mutate)
+        (plan, clip), live_status, live_error = with_stock_clipboard_reloaded(paths, mutate)
     else:
         plan, clip = mutate()
     if not plan["removed"] and live_status == "synced":
@@ -966,9 +1040,16 @@ def compute_status(paths: Paths, cfg: dict[str, Any], state: dict[str, Any]) -> 
         )
     last_partial_wipe = bool(state.get("last_partial_wipe", False))
     last_error = str(state.get("last_error", ""))
+    clipboard_restore_pending = paths.recovery_file.is_file()
     if last_partial_wipe:
         classes = classes + ["partial"]
         tooltip_lines.append(f"WARNING: last wipe was partial: {last_error}")
+    if clipboard_restore_pending:
+        if "partial" not in classes:
+            classes = classes + ["partial"]
+        tooltip_lines.append(
+            f"WARNING: {STOCK_CLIPBOARD_ID} restore pending after interrupted sync"
+        )
 
     return {
         "text": text,
@@ -989,6 +1070,7 @@ def compute_status(paths: Paths, cfg: dict[str, Any], state: dict[str, Any]) -> 
         "last_action_at": int(state.get("last_action_at", 0)),
         "last_partial_wipe": last_partial_wipe,
         "last_error": last_error,
+        "clipboard_restore_pending": clipboard_restore_pending,
         "history_path": str(paths.history_file),
         "state_path": str(paths.state_file),
         "config_path": str(paths.config_file),
@@ -1095,6 +1177,7 @@ def run_watch(paths: Paths, interval_override: int, once: bool) -> int:
     while not stop_requested:
         lock = with_lock(paths)
         try:
+            recover_stock_clipboard(paths)
             cfg = load_config(paths)
             state = load_state(paths)
             if cfg.get("auto_scrub", True):
@@ -1128,6 +1211,7 @@ def main(argv: list[str] | None = None) -> int:
 
     lock = with_lock(paths)
     try:
+        recover_stock_clipboard(paths)
         cfg = load_config(paths)
         state = load_state(paths)
         if not paths.config_file.is_file():
