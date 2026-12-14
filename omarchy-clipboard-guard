@@ -36,6 +36,8 @@ DEFAULT_STATE: dict[str, Any] = {
     "purged_count": 0,
     "last_action": "idle",
     "last_action_at": 0,
+    "last_partial_wipe": False,
+    "last_error": "",
     "tracked_secrets": {},
 }
 
@@ -200,6 +202,10 @@ def load_state(paths: Paths) -> dict[str, Any]:
             state["last_action"] = raw["last_action"]
         if isinstance(raw.get("last_action_at"), int):
             state["last_action_at"] = raw["last_action_at"]
+        if isinstance(raw.get("last_partial_wipe"), bool):
+            state["last_partial_wipe"] = raw["last_partial_wipe"]
+        if isinstance(raw.get("last_error"), str):
+            state["last_error"] = raw["last_error"]
         if isinstance(raw.get("tracked_secrets"), dict):
             cleaned: dict[str, dict[str, Any]] = {}
             for key, val in raw["tracked_secrets"].items():
@@ -350,22 +356,36 @@ def detect_secret_pattern(entry: Any) -> str | None:
     return None
 
 
-def clear_active_clipboard() -> bool:
-    if os.environ.get("OMARCHY_CLIPBOARD_GUARD_NO_CLIPBOARD") == "1":
-        return False
+def clear_active_clipboard_with_status(should_clear: bool) -> tuple[bool, str, str]:
+    """Attempt to clear the active clipboard when requested.
+
+    Returns (cleared, status, error_message) where status is one of:
+    - "cleared": active clipboard was cleared
+    - "skipped": clearing was intentionally disabled or not needed
+    - "failed": clearing was requested but no backend succeeded
+    """
+    if not should_clear or os.environ.get("OMARCHY_CLIPBOARD_GUARD_NO_CLIPBOARD") == "1":
+        return False, "skipped", ""
+
     wl_copy = shutil.which("wl-copy")
     if wl_copy:
         try:
             res = subprocess.run(
                 [wl_copy, "--clear"],
                 check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
                 timeout=3,
             )
-            return res.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
+            if res.returncode == 0:
+                return True, "cleared", ""
+            detail = (res.stderr or res.stdout or "").strip()
+            msg = f"wl-copy --clear exited with status {res.returncode}"
+            if detail:
+                msg = f"{msg}: {detail}"
+            return False, "failed", msg
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, "failed", f"wl-copy --clear failed: {exc}"
 
     xclip = shutil.which("xclip")
     if xclip:
@@ -374,13 +394,18 @@ def clear_active_clipboard() -> bool:
                 [xclip, "-selection", "clipboard", "-i"],
                 input=b"",
                 check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
                 timeout=3,
             )
-            return res.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
+            if res.returncode == 0:
+                return True, "cleared", ""
+            detail = (res.stderr or res.stdout or b"").decode("utf-8", errors="replace").strip()
+            msg = f"xclip exited with status {res.returncode}"
+            if detail:
+                msg = f"{msg}: {detail}"
+            return False, "failed", msg
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, "failed", f"xclip failed: {exc}"
 
     xsel = shutil.which("xsel")
     if xsel:
@@ -388,14 +413,164 @@ def clear_active_clipboard() -> bool:
             res = subprocess.run(
                 [xsel, "--clipboard", "--clear"],
                 check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
                 timeout=3,
             )
-            return res.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
-    return False
+            if res.returncode == 0:
+                return True, "cleared", ""
+            detail = (res.stderr or res.stdout or "").strip()
+            msg = f"xsel exited with status {res.returncode}"
+            if detail:
+                msg = f"{msg}: {detail}"
+            return False, "failed", msg
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, "failed", f"xsel failed: {exc}"
+
+    return False, "failed", "no clipboard clearing utility found (wl-copy, xclip, or xsel)"
+
+
+def clear_active_clipboard() -> bool:
+    cleared, _, _ = clear_active_clipboard_with_status(True)
+    return cleared
+
+
+def _run_omarchy_shell(*args: str, timeout: float = 5.0) -> tuple[bool, str, str]:
+    shell_bin = shutil.which("omarchy-shell")
+    if not shell_bin:
+        return False, "", "omarchy-shell not found"
+    try:
+        res = subprocess.run(
+            [shell_bin, *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, "", str(exc)
+    out = (res.stdout or "").strip()
+    err = (res.stderr or "").strip()
+    return res.returncode == 0, out, err
+
+
+def _probe_stock_clipboard_plugin(paths: Paths) -> tuple[str, str]:
+    """Check whether Omarchy's built-in omarchy.clipboard plugin is active.
+
+    Returns (state, detail) where state is one of:
+    - "enabled": omarchy-shell is running and omarchy.clipboard is enabled
+    - "plugin_disabled": omarchy-shell is running and omarchy.clipboard is not enabled
+    - "shell_offline": omarchy-shell is not installed or not running
+    - "custom_history": history path is overridden away from stock Omarchy state
+    - "failed": omarchy-shell responded unexpectedly
+    """
+    stock_path = paths.omarchy_state_dir / "clipboard-history.json"
+    if paths.history_file != stock_path:
+        return "custom_history", ""
+
+    shell_bin = shutil.which("omarchy-shell")
+    if not shell_bin:
+        return "shell_offline", ""
+
+    ok, out, err = _run_omarchy_shell("shell", "listPlugins")
+    if not ok:
+        lower = f"{out} {err}".lower()
+        if any(
+            token in lower
+            for token in (
+                "not running",
+                "not ready",
+                "no running instances",
+                "omarchy_path is not set",
+                "config not found",
+            )
+        ):
+            return "shell_offline", ""
+        return "failed", err or out or "omarchy-shell shell listPlugins failed"
+
+    try:
+        plugins = json.loads(out)
+    except json.JSONDecodeError as exc:
+        return "failed", f"invalid listPlugins JSON from omarchy-shell: {exc}"
+
+    if not isinstance(plugins, list):
+        return "failed", "unexpected listPlugins payload from omarchy-shell"
+
+    for item in plugins:
+        if isinstance(item, dict) and item.get("id") == "omarchy.clipboard":
+            return ("enabled", "") if bool(item.get("enabled")) else ("plugin_disabled", "")
+    return "plugin_disabled", ""
+
+
+def _sync_stock_clipboard_mutation(paths: Paths, mutate_fn: Any) -> tuple[Any, str, str]:
+    """Execute a history/clipboard mutation synchronized with stock omarchy.clipboard.
+
+    On Omarchy 4.6.0+, omarchy.clipboard loads clipboard-history.json once at
+    startup and overwrites it from its in-memory history on the next copy.
+    When omarchy.clipboard is running, unload it before mutating history and
+    active clipboard, then re-enable it so its in-memory history reloads cleanly
+    from the updated file.
+    """
+    probe_state, probe_detail = _probe_stock_clipboard_plugin(paths)
+    if probe_state == "failed":
+        result = mutate_fn()
+        return result, "failed", probe_detail
+    if probe_state != "enabled":
+        result = mutate_fn()
+        return result, probe_state, ""
+
+    ok_off, out_off, err_off = _run_omarchy_shell(
+        "shell", "setPluginEnabled", "omarchy.clipboard", "false"
+    )
+    if not ok_off or out_off not in ("ok", ""):
+        result = mutate_fn()
+        detail = err_off or out_off or "failed to unload omarchy.clipboard"
+        return result, "failed", f"could not unload omarchy.clipboard before wipe: {detail}"
+
+    sync_status = "reloaded"
+    sync_error = ""
+    try:
+        result = mutate_fn()
+    finally:
+        ok_on, out_on, err_on = _run_omarchy_shell(
+            "shell", "setPluginEnabled", "omarchy.clipboard", "true"
+        )
+        if not ok_on or out_on not in ("ok", ""):
+            detail = err_on or out_on or "failed to reload omarchy.clipboard"
+            sync_status = "failed"
+            sync_error = f"could not reload omarchy.clipboard after wipe: {detail}"
+
+    return result, sync_status, sync_error
+
+
+def _finalize_wipe_result(
+    result: dict[str, Any],
+    state: dict[str, Any],
+    paths: Paths,
+    *,
+    clear_status: str,
+    clear_error: str,
+    sync_status: str,
+    sync_error: str,
+) -> dict[str, Any]:
+    errors: list[str] = []
+    if clear_status == "failed" and clear_error:
+        errors.append(f"active clipboard: {clear_error}")
+    if sync_status == "failed" and sync_error:
+        errors.append(f"stock clipboard sync: {sync_error}")
+    partial_wipe = bool(errors) or clear_status == "failed" or sync_status == "failed"
+
+    state["last_partial_wipe"] = partial_wipe
+    state["last_error"] = "; ".join(errors) if partial_wipe else ""
+    save_state(paths, state)
+
+    result["clipboard_clear_status"] = clear_status
+    result["clipboard_clear_error"] = clear_error
+    result["history_sync_status"] = sync_status
+    result["history_sync_error"] = sync_error
+    result["partial_wipe"] = partial_wipe
+    result["errors"] = errors
+    return result
 
 
 def send_notification(cfg: dict[str, Any], title: str, body: str) -> None:
@@ -438,32 +613,53 @@ def do_purge(
     clear_clipboard: bool,
     action_label: str = "purge",
 ) -> dict[str, Any]:
-    entries, wrapper, list_key, existed = read_history(paths)
-    removed_entries = len(entries)
-    removed_images = delete_entry_images(entries, paths)
-    removed_images += delete_all_clipboard_images(paths)
+    should_clear = clear_clipboard and bool(cfg.get("clear_active_clipboard", True))
 
-    if existed or paths.omarchy_state_dir.is_dir():
-        write_history(paths, [], wrapper, list_key)
+    def _mutate() -> tuple[int, int, bool, str, str]:
+        entries, wrapper, list_key, existed = read_history(paths)
+        removed_entries = len(entries)
+        removed_images = delete_entry_images(entries, paths)
+        removed_images += delete_all_clipboard_images(paths)
 
-    clipboard_cleared = False
-    if clear_clipboard and cfg.get("clear_active_clipboard", True):
-        clipboard_cleared = clear_active_clipboard()
+        if existed or paths.omarchy_state_dir.is_dir():
+            write_history(paths, [], wrapper, list_key)
+
+        clipboard_cleared, clear_status, clear_error = clear_active_clipboard_with_status(
+            should_clear
+        )
+        return removed_entries, removed_images, clipboard_cleared, clear_status, clear_error
+
+    (
+        removed_entries,
+        removed_images,
+        clipboard_cleared,
+        clear_status,
+        clear_error,
+    ), sync_status, sync_error = _sync_stock_clipboard_mutation(paths, _mutate)
 
     ts = now_ts()
-    state["purged_count"] = int(state.get("purged_count", 0)) + max(removed_entries, 1 if removed_images else 0)
+    state["purged_count"] = int(state.get("purged_count", 0)) + max(
+        removed_entries, 1 if removed_images else 0
+    )
     state["tracked_secrets"] = {}
     state["last_action"] = action_label
     state["last_action_at"] = ts
-    save_state(paths, state)
 
-    return {
-        "action": action_label,
-        "removed_entries": removed_entries,
-        "removed_images": removed_images,
-        "clipboard_cleared": clipboard_cleared,
-        "timestamp": ts,
-    }
+    return _finalize_wipe_result(
+        {
+            "action": action_label,
+            "removed_entries": removed_entries,
+            "removed_images": removed_images,
+            "clipboard_cleared": clipboard_cleared,
+            "timestamp": ts,
+        },
+        state,
+        paths,
+        clear_status=clear_status,
+        clear_error=clear_error,
+        sync_status=sync_status,
+        sync_error=sync_error,
+    )
 
 
 def do_purge_last(
@@ -477,58 +673,88 @@ def do_purge_last(
     if count < 1:
         raise ValueError("count must be >= 1")
 
-    entries, wrapper, list_key, existed = read_history(paths)
-    if not entries:
+    initial_entries, _, _, _ = read_history(paths)
+    if not initial_entries:
         return {
             "action": "purge-last",
             "removed_entries": 0,
             "removed_images": 0,
             "clipboard_cleared": False,
+            "clipboard_clear_status": "skipped",
+            "clipboard_clear_error": "",
+            "history_sync_status": "skipped",
+            "history_sync_error": "",
+            "partial_wipe": False,
+            "errors": [],
         }
 
-    # Determine ordering: if timestamps are ascending, newest is at the end;
-    # otherwise (typical Omarchy / cliphist newest-first list), newest is at index 0.
-    newest_first = True
-    if len(entries) >= 2:
-        first_ts = entry_timestamp(entries[0])
-        last_ts = entry_timestamp(entries[-1])
-        if first_ts is not None and last_ts is not None and last_ts > first_ts:
-            newest_first = False
+    should_clear = clear_clipboard and bool(cfg.get("clear_active_clipboard", True))
 
-    n = min(count, len(entries))
-    if newest_first:
-        removed = entries[:n]
-        kept = entries[n:]
-    else:
-        removed = entries[-n:]
-        kept = entries[:-n]
+    def _mutate() -> tuple[list[Any], list[Any], int, bool, str, str]:
+        entries, wrapper, list_key, existed = read_history(paths)
+        if not entries:
+            return [], [], 0, False, "skipped", ""
 
-    removed_images = delete_entry_images(removed, paths)
-    if existed:
-        write_history(paths, kept, wrapper, list_key)
+        # Determine ordering: if timestamps are ascending, newest is at the end;
+        # otherwise (typical Omarchy / cliphist newest-first list), newest is at index 0.
+        newest_first = True
+        if len(entries) >= 2:
+            first_ts = entry_timestamp(entries[0])
+            last_ts = entry_timestamp(entries[-1])
+            if first_ts is not None and last_ts is not None and last_ts > first_ts:
+                newest_first = False
+
+        n = min(count, len(entries))
+        if newest_first:
+            removed = entries[:n]
+            kept = entries[n:]
+        else:
+            removed = entries[-n:]
+            kept = entries[:-n]
+
+        removed_images = delete_entry_images(removed, paths)
+        if existed:
+            write_history(paths, kept, wrapper, list_key)
+
+        clipboard_cleared, clear_status, clear_error = clear_active_clipboard_with_status(
+            should_clear
+        )
+        return removed, kept, removed_images, clipboard_cleared, clear_status, clear_error
+
+    (
+        removed,
+        kept,
+        removed_images,
+        clipboard_cleared,
+        clear_status,
+        clear_error,
+    ), sync_status, sync_error = _sync_stock_clipboard_mutation(paths, _mutate)
 
     removed_fps = {entry_fingerprint(e) for e in removed}
     tracked = state.get("tracked_secrets", {})
     for fp in removed_fps:
         tracked.pop(fp, None)
 
-    clipboard_cleared = False
-    if clear_clipboard and cfg.get("clear_active_clipboard", True):
-        clipboard_cleared = clear_active_clipboard()
-
     ts = now_ts()
     state["purged_count"] = int(state.get("purged_count", 0)) + len(removed)
     state["last_action"] = "purge-last"
     state["last_action_at"] = ts
-    save_state(paths, state)
 
-    return {
-        "action": "purge-last",
-        "removed_entries": len(removed),
-        "removed_images": removed_images,
-        "clipboard_cleared": clipboard_cleared,
-        "remaining_entries": len(kept),
-    }
+    return _finalize_wipe_result(
+        {
+            "action": "purge-last",
+            "removed_entries": len(removed),
+            "removed_images": removed_images,
+            "clipboard_cleared": clipboard_cleared,
+            "remaining_entries": len(kept),
+        },
+        state,
+        paths,
+        clear_status=clear_status,
+        clear_error=clear_error,
+        sync_status=sync_status,
+        sync_error=sync_error,
+    )
 
 
 def do_purge_matching(
@@ -546,61 +772,91 @@ def do_purge_matching(
     except re.error as exc:
         raise ValueError(f"invalid regular expression: {exc}") from exc
 
-    entries, wrapper, list_key, existed = read_history(paths)
-    kept: list[Any] = []
-    removed: list[Any] = []
-    removed_first = False
+    initial_entries, _, _, _ = read_history(paths)
+    if not any(any(regex.search(t) for t in extract_texts(e)) for e in initial_entries):
+        return {
+            "action": "purge-matching",
+            "removed_entries": 0,
+            "removed_images": 0,
+            "clipboard_cleared": False,
+            "clipboard_clear_status": "skipped",
+            "clipboard_clear_error": "",
+            "history_sync_status": "skipped",
+            "history_sync_error": "",
+            "partial_wipe": False,
+            "errors": [],
+            "remaining_entries": len(initial_entries),
+        }
 
-    for idx, entry in enumerate(entries):
-        texts = extract_texts(entry)
-        if any(regex.search(t) for t in texts):
-            removed.append(entry)
-            if idx == 0:
-                removed_first = True
-        else:
-            kept.append(entry)
+    def _mutate() -> tuple[list[Any], list[Any], int, bool, str, str]:
+        entries, wrapper, list_key, existed = read_history(paths)
+        kept: list[Any] = []
+        removed: list[Any] = []
+        removed_first = False
 
-    removed_images = delete_entry_images(removed, paths)
-    if removed and existed:
-        write_history(paths, kept, wrapper, list_key)
+        for idx, entry in enumerate(entries):
+            texts = extract_texts(entry)
+            if any(regex.search(t) for t in texts):
+                removed.append(entry)
+                if idx == 0:
+                    removed_first = True
+            else:
+                kept.append(entry)
+
+        removed_images = delete_entry_images(removed, paths)
+        if removed and existed:
+            write_history(paths, kept, wrapper, list_key)
+
+        should_clear = removed_first and clear_clipboard and bool(cfg.get("clear_active_clipboard", True))
+        clipboard_cleared, clear_status, clear_error = clear_active_clipboard_with_status(
+            should_clear
+        )
+        return removed, kept, removed_images, clipboard_cleared, clear_status, clear_error
+
+    (
+        removed,
+        kept,
+        removed_images,
+        clipboard_cleared,
+        clear_status,
+        clear_error,
+    ), sync_status, sync_error = _sync_stock_clipboard_mutation(paths, _mutate)
 
     tracked = state.get("tracked_secrets", {})
     for entry in removed:
         tracked.pop(entry_fingerprint(entry), None)
-
-    clipboard_cleared = False
-    if removed_first and clear_clipboard and cfg.get("clear_active_clipboard", True):
-        clipboard_cleared = clear_active_clipboard()
 
     ts = now_ts()
     if removed:
         state["purged_count"] = int(state.get("purged_count", 0)) + len(removed)
         state["last_action"] = "purge-matching"
         state["last_action_at"] = ts
-        save_state(paths, state)
 
-    return {
-        "action": "purge-matching",
-        "removed_entries": len(removed),
-        "removed_images": removed_images,
-        "clipboard_cleared": clipboard_cleared,
-        "remaining_entries": len(kept),
-    }
+    return _finalize_wipe_result(
+        {
+            "action": "purge-matching",
+            "removed_entries": len(removed),
+            "removed_images": removed_images,
+            "clipboard_cleared": clipboard_cleared,
+            "remaining_entries": len(kept),
+        },
+        state,
+        paths,
+        clear_status=clear_status,
+        clear_error=clear_error,
+        sync_status=sync_status,
+        sync_error=sync_error,
+    )
 
 
-def do_scrub(
-    paths: Paths,
-    cfg: dict[str, Any],
-    state: dict[str, Any],
+def _plan_scrub(
+    entries: list[Any],
+    tracked_in: dict[str, dict[str, Any]],
     *,
-    immediate: bool = False,
-    clear_clipboard: bool = True,
-) -> dict[str, Any]:
-    ts = now_ts()
-    ttl = 0 if immediate else int(cfg.get("ttl_seconds", 30))
-    entries, wrapper, list_key, existed = read_history(paths)
-    tracked: dict[str, dict[str, Any]] = dict(state.get("tracked_secrets", {}))
-
+    ts: int,
+    ttl: int,
+) -> tuple[list[Any], list[Any], list[str], dict[str, dict[str, Any]], bool]:
+    tracked: dict[str, dict[str, Any]] = dict(tracked_in)
     kept: list[Any] = []
     removed: list[Any] = []
     matched_patterns: list[str] = []
@@ -633,43 +889,121 @@ def do_scrub(
         else:
             kept.append(entry)
 
-    # Prune fingerprints no longer present in history
     for stale_fp in list(tracked.keys()):
         if stale_fp not in active_fps:
             tracked.pop(stale_fp, None)
 
-    removed_images = delete_entry_images(removed, paths)
-    if removed and existed:
-        write_history(paths, kept, wrapper, list_key)
+    return kept, removed, matched_patterns, tracked, removed_first
 
-    clipboard_cleared = False
-    if removed_first and clear_clipboard and cfg.get("clear_active_clipboard", True):
-        clipboard_cleared = clear_active_clipboard()
+
+def do_scrub(
+    paths: Paths,
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    immediate: bool = False,
+    clear_clipboard: bool = True,
+) -> dict[str, Any]:
+    ts = now_ts()
+    ttl = 0 if immediate else int(cfg.get("ttl_seconds", 30))
+    initial_entries, _, _, _ = read_history(paths)
+    kept, removed, matched_patterns, tracked, _ = _plan_scrub(
+        initial_entries, state.get("tracked_secrets", {}), ts=ts, ttl=ttl
+    )
+
+    if not removed:
+        state["tracked_secrets"] = tracked
+        save_state(paths, state)
+        return {
+            "action": "scrub",
+            "scrubbed": 0,
+            "patterns": [],
+            "pending_secrets": len(tracked),
+            "removed_images": 0,
+            "clipboard_cleared": False,
+            "clipboard_clear_status": "skipped",
+            "clipboard_clear_error": "",
+            "history_sync_status": "skipped",
+            "history_sync_error": "",
+            "partial_wipe": False,
+            "errors": [],
+            "remaining_entries": len(kept),
+        }
+
+    def _mutate() -> tuple[list[Any], list[Any], list[str], dict[str, dict[str, Any]], int, bool, str, str]:
+        entries, wrapper, list_key, existed = read_history(paths)
+        m_kept, m_removed, m_patterns, m_tracked, m_removed_first = _plan_scrub(
+            entries, state.get("tracked_secrets", {}), ts=ts, ttl=ttl
+        )
+        removed_images = delete_entry_images(m_removed, paths)
+        if m_removed and existed:
+            write_history(paths, m_kept, wrapper, list_key)
+        should_clear = m_removed_first and clear_clipboard and bool(cfg.get("clear_active_clipboard", True))
+        clipboard_cleared, clear_status, clear_error = clear_active_clipboard_with_status(
+            should_clear
+        )
+        return (
+            m_kept,
+            m_removed,
+            m_patterns,
+            m_tracked,
+            removed_images,
+            clipboard_cleared,
+            clear_status,
+            clear_error,
+        )
+
+    (
+        kept,
+        removed,
+        matched_patterns,
+        tracked,
+        removed_images,
+        clipboard_cleared,
+        clear_status,
+        clear_error,
+    ), sync_status, sync_error = _sync_stock_clipboard_mutation(paths, _mutate)
 
     state["tracked_secrets"] = tracked
     if removed:
         state["scrubbed_count"] = int(state.get("scrubbed_count", 0)) + len(removed)
         state["last_action"] = "scrub"
         state["last_action_at"] = ts
-    save_state(paths, state)
+
+    res = _finalize_wipe_result(
+        {
+            "action": "scrub",
+            "scrubbed": len(removed),
+            "patterns": sorted(set(matched_patterns)),
+            "pending_secrets": len(tracked),
+            "removed_images": removed_images,
+            "clipboard_cleared": clipboard_cleared,
+            "remaining_entries": len(kept),
+        },
+        state,
+        paths,
+        clear_status=clear_status,
+        clear_error=clear_error,
+        sync_status=sync_status,
+        sync_error=sync_error,
+    )
 
     if removed:
         unique_patterns = sorted(set(matched_patterns))
-        send_notification(
-            cfg,
-            "Clipboard secret scrubbed",
-            f"Removed {len(removed)} sensitive item(s): {', '.join(unique_patterns)}",
-        )
+        if res["partial_wipe"]:
+            send_notification(
+                cfg,
+                "Clipboard secret scrub incomplete",
+                f"Removed {len(removed)} item(s) ({', '.join(unique_patterns)}), but partial wipe: {state['last_error']}",
+            )
+        else:
+            send_notification(
+                cfg,
+                "Clipboard secret scrubbed",
+                f"Removed {len(removed)} sensitive item(s): {', '.join(unique_patterns)}",
+            )
 
-    return {
-        "action": "scrub",
-        "scrubbed": len(removed),
-        "patterns": sorted(set(matched_patterns)),
-        "pending_secrets": len(tracked),
-        "removed_images": removed_images,
-        "clipboard_cleared": clipboard_cleared,
-        "remaining_entries": len(kept),
-    }
+    return res
 
 
 def compute_status(paths: Paths, cfg: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
@@ -722,6 +1056,11 @@ def compute_status(paths: Paths, cfg: dict[str, Any], state: dict[str, Any]) -> 
         tooltip_lines.append(
             f"Pending secrets: {len(tracked)} (next scrub in {next_scrub_in}s)"
         )
+    last_partial_wipe = bool(state.get("last_partial_wipe", False))
+    last_error = str(state.get("last_error", ""))
+    if last_partial_wipe:
+        classes.append("warning")
+        tooltip_lines.append(f"Partial wipe warning: {last_error or 'clipboard clear or sync failed'}")
 
     return {
         "text": text,
@@ -740,6 +1079,8 @@ def compute_status(paths: Paths, cfg: dict[str, Any], state: dict[str, Any]) -> 
         "protection_state": protection_state,
         "last_action": state.get("last_action", "idle"),
         "last_action_at": int(state.get("last_action_at", 0)),
+        "last_partial_wipe": last_partial_wipe,
+        "last_error": last_error,
         "history_path": str(paths.history_file),
         "state_path": str(paths.state_file),
         "config_path": str(paths.config_file),
@@ -830,13 +1171,15 @@ def run_watch(paths: Paths, interval_override: int, once: bool) -> int:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
+    last_rc = 0
     while not stop_requested:
         lock = with_lock(paths)
         try:
             cfg = load_config(paths)
             state = load_state(paths)
             if cfg.get("auto_scrub", True):
-                do_scrub(paths, cfg, state, immediate=False, clear_clipboard=True)
+                res = do_scrub(paths, cfg, state, immediate=False, clear_clipboard=True)
+                last_rc = 1 if res.get("partial_wipe") else 0
             sleep_sec = interval_override if interval_override > 0 else int(cfg.get("poll_interval_seconds", 5))
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
@@ -849,7 +1192,7 @@ def run_watch(paths: Paths, interval_override: int, once: bool) -> int:
         while not stop_requested and time.monotonic() < deadline:
             time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
 
-    return 0
+    return last_rc if once else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -886,12 +1229,11 @@ def main(argv: list[str] | None = None) -> int:
 
         if command == "purge":
             res = do_purge(paths, cfg, state, clear_clipboard=not args.no_clipboard)
-            emit(
-                res,
-                args.json,
-                f"Purged {res['removed_entries']} clipboard entry(s) and {res['removed_images']} image(s).",
-            )
-            return 0
+            human = f"Purged {res['removed_entries']} clipboard entry(s) and {res['removed_images']} image(s)."
+            if res.get("partial_wipe"):
+                human += f" WARNING (partial wipe): {'; '.join(res.get('errors', []))}"
+            emit(res, args.json, human)
+            return 1 if res.get("partial_wipe") else 0
 
         if command == "purge-last":
             try:
@@ -901,12 +1243,11 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError as exc:
                 print(f"omarchy-clipboard-guard: {exc}", file=sys.stderr)
                 return 2
-            emit(
-                res,
-                args.json,
-                f"Removed last {res['removed_entries']} clipboard entry(s) and {res['removed_images']} image(s).",
-            )
-            return 0
+            human = f"Removed last {res['removed_entries']} clipboard entry(s) and {res['removed_images']} image(s)."
+            if res.get("partial_wipe"):
+                human += f" WARNING (partial wipe): {'; '.join(res.get('errors', []))}"
+            emit(res, args.json, human)
+            return 1 if res.get("partial_wipe") else 0
 
         if command == "purge-matching":
             try:
@@ -921,12 +1262,11 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError as exc:
                 print(f"omarchy-clipboard-guard: {exc}", file=sys.stderr)
                 return 2
-            emit(
-                res,
-                args.json,
-                f"Removed {res['removed_entries']} matching entry(s) and {res['removed_images']} image(s).",
-            )
-            return 0
+            human = f"Removed {res['removed_entries']} matching entry(s) and {res['removed_images']} image(s)."
+            if res.get("partial_wipe"):
+                human += f" WARNING (partial wipe): {'; '.join(res.get('errors', []))}"
+            emit(res, args.json, human)
+            return 1 if res.get("partial_wipe") else 0
 
         if command == "scrub":
             res = do_scrub(
@@ -936,12 +1276,11 @@ def main(argv: list[str] | None = None) -> int:
                 immediate=args.immediate,
                 clear_clipboard=not args.no_clipboard,
             )
-            emit(
-                res,
-                args.json,
-                f"Scrubbed {res['scrubbed']} secret(s); {res['pending_secrets']} pending TTL.",
-            )
-            return 0
+            human = f"Scrubbed {res['scrubbed']} secret(s); {res['pending_secrets']} pending TTL."
+            if res.get("partial_wipe"):
+                human += f" WARNING (partial wipe): {'; '.join(res.get('errors', []))}"
+            emit(res, args.json, human)
+            return 1 if res.get("partial_wipe") else 0
 
         if command == "ephemeral":
             if args.mode == "on":
@@ -994,11 +1333,11 @@ def main(argv: list[str] | None = None) -> int:
                     clear_clipboard=not args.no_clipboard,
                     action_label=f"session-{args.event}",
                 )
-                emit(
-                    res,
-                    args.json,
-                    f"Session {args.event} wipe: removed {res['removed_entries']} entry(s) and {res['removed_images']} image(s).",
-                )
+                human = f"Session {args.event} wipe: removed {res['removed_entries']} entry(s) and {res['removed_images']} image(s)."
+                if res.get("partial_wipe"):
+                    human += f" WARNING (partial wipe): {'; '.join(res.get('errors', []))}"
+                emit(res, args.json, human)
+                return 1 if res.get("partial_wipe") else 0
             else:
                 res = {
                     "action": f"session-{args.event}",

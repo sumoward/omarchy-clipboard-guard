@@ -16,10 +16,15 @@ BarWidget {
   property var guardState: null
   property bool refreshPending: false
   property bool error: false
+  property bool actionError: false
+  property string actionErrorText: ""
   property bool popupOpen: false
 
   readonly property bool ephemeralOn: guardState !== null && guardState.ephemeral === true
   readonly property bool autoScrubOn: guardState !== null && guardState.auto_scrub === true
+  readonly property bool partialWipe: guardState !== null && guardState.last_partial_wipe === true
+  readonly property string lastError: guardState !== null && guardState.last_error ? guardState.last_error : ""
+  readonly property bool hasWarning: root.partialWipe || root.actionError
   readonly property int ttlSeconds: guardState !== null ? guardState.ttl_seconds : 30
   readonly property int scrubbedCount: guardState !== null ? guardState.scrubbed_count : 0
   readonly property int purgedCount: guardState !== null ? guardState.purged_count : 0
@@ -109,15 +114,28 @@ BarWidget {
     id: scrubProcess
     command: [root.program, "scrub", "--json"]
     onExited: function(exitCode) {
-      if (exitCode === 0) root.refresh()
+      if (exitCode !== 0) {
+        root.actionError = true
+        root.actionErrorText = "Partial secret scrub: active clipboard or stock history could not be synced."
+      } else {
+        root.actionError = false
+        root.actionErrorText = ""
+      }
+      root.refresh()
     }
   }
 
   Process {
     id: actionProcess
     onExited: function(exitCode) {
-      if (exitCode === 0) root.refresh()
-      else root.error = true
+      if (exitCode !== 0) {
+        root.actionError = true
+        root.actionErrorText = "Partial wipe: active clipboard or stock history could not be synced."
+      } else {
+        root.actionError = false
+        root.actionErrorText = ""
+      }
+      root.refresh()
     }
   }
 
@@ -128,15 +146,20 @@ BarWidget {
     text: {
       if (root.error) return "󰒃 !"
       var icon = root.ephemeralOn ? "󰌾" : (root.autoScrubOn ? "󰒃" : "󰒄")
+      if (root.hasWarning) return icon + " !"
       if (root.pendingSecrets > 0) return icon + " " + root.totalProtected + " · " + root.pendingSecrets
       return root.totalProtected > 0 ? (icon + " " + root.totalProtected) : icon
     }
-    dimmed: !root.ephemeralOn && !root.autoScrubOn
+    dimmed: !root.ephemeralOn && !root.autoScrubOn && !root.hasWarning
     fixedHeight: vertical ? labelWidth + 16 : -1
     textRotation: vertical ? 90 : 0
     tooltipText: root.error
       ? "Clipboard Guard could not run. Try omarchy-clipboard-guard status in a terminal."
-      : (root.guardState ? root.guardState.tooltip + "\nLeft click: panel · Right click: wipe now · Middle click: scrub now" : "Clipboard Guard is loading")
+      : (root.guardState
+          ? root.guardState.tooltip
+            + (root.actionError && !root.partialWipe ? "\nWarning: " + root.actionErrorText : "")
+            + "\nLeft click: panel · Right click: wipe now · Middle click: scrub now"
+          : "Clipboard Guard is loading")
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
         root.runAction(["purge"])
@@ -252,6 +275,26 @@ BarWidget {
                 }
               }
             }
+          }
+        }
+
+        Rectangle {
+          Layout.fillWidth: true
+          visible: root.hasWarning
+          implicitHeight: partialWipeText.implicitHeight + 14
+          radius: 6
+          color: Commons.Color.warningMuted || "#3a2e1d"
+          border.width: 1
+          border.color: Commons.Color.danger || "#f7768e"
+
+          Text {
+            id: partialWipeText
+            anchors.fill: parent
+            anchors.margins: 7
+            wrapMode: Text.WordWrap
+            text: "Partial wipe: " + (root.lastError || root.actionErrorText || "active clipboard or stock history sync failed")
+            font.pixelSize: 11
+            color: Commons.Color.danger || "#f7768e"
           }
         }
 

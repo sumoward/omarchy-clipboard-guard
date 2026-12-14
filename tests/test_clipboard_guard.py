@@ -47,6 +47,7 @@ class ClipboardGuardTests(unittest.TestCase):
         *args: str,
         now: int | None = None,
         expect_rc: int = 0,
+        env_overrides: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env["HOME"] = str(self.home)
@@ -56,6 +57,8 @@ class ClipboardGuardTests(unittest.TestCase):
         env["OMARCHY_CLIPBOARD_GUARD_NO_NOTIFY"] = "1"
         if now is not None:
             env["OMARCHY_CLIPBOARD_GUARD_NOW"] = str(now)
+        if env_overrides:
+            env.update(env_overrides)
         res = subprocess.run(
             [sys.executable, str(CLI), *args],
             env=env,
@@ -261,6 +264,164 @@ class ClipboardGuardTests(unittest.TestCase):
         self.assertEqual(res["history_count"], 0)
         self.run_cli("purge", "--json", now=7001)
         self.assertEqual(self.read_history(), [])
+
+    def test_failed_active_clipboard_clear_returns_nonzero_and_distinguishes_skip(self) -> None:
+        # Intentional skip via --no-clipboard succeeds cleanly
+        self.write_history(["item-1"])
+        skipped = json.loads(self.run_cli("purge", "--no-clipboard", "--json", now=8000).stdout)
+        self.assertEqual(skipped["clipboard_clear_status"], "skipped")
+        self.assertFalse(skipped["clipboard_cleared"])
+        self.assertFalse(skipped["partial_wipe"])
+
+        # Replace wl-copy with a failing stub
+        wl_copy = self.bin_dir / "wl-copy"
+        wl_copy.write_text(
+            "#!/bin/sh\necho 'wayland display unavailable' >&2\nexit 1\n",
+            encoding="utf-8",
+        )
+        wl_copy.chmod(0o755)
+
+        self.write_history(["secret-entry"])
+        failed_purge = json.loads(
+            self.run_cli("purge", "--json", now=8001, expect_rc=1).stdout
+        )
+        self.assertEqual(failed_purge["clipboard_clear_status"], "failed")
+        self.assertFalse(failed_purge["clipboard_cleared"])
+        self.assertTrue(failed_purge["partial_wipe"])
+        self.assertIn("wayland display unavailable", failed_purge["clipboard_clear_error"])
+
+        # Status surfaces partial wipe warning for the widget
+        status = json.loads(self.run_cli("status", "--json", now=8002).stdout)
+        self.assertTrue(status["last_partial_wipe"])
+        self.assertIn("warning", status["class"])
+        self.assertIn("wayland display unavailable", status["last_error"])
+
+        # session-hook also exits non-zero on failed active-clipboard clear
+        self.run_cli("ephemeral", "on")
+        self.write_history(["lock-secret"])
+        failed_hook = json.loads(
+            self.run_cli("session-hook", "lock", "--json", now=8003, expect_rc=1).stdout
+        )
+        self.assertTrue(failed_hook["partial_wipe"])
+        self.assertEqual(failed_hook["clipboard_clear_status"], "failed")
+
+        # scrub --immediate removing top secret entry also exits non-zero when clear fails
+        fake_ghp = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"
+        self.write_history([fake_ghp, "safe"])
+        failed_scrub = json.loads(
+            self.run_cli("scrub", "--immediate", "--json", now=8004, expect_rc=1).stdout
+        )
+        self.assertTrue(failed_scrub["partial_wipe"])
+        self.assertEqual(failed_scrub["clipboard_clear_status"], "failed")
+
+        # Subsequent clean purge clears last_partial_wipe
+        wl_copy.write_text(f'#!/bin/sh\necho "$*" >> "{self.wl_log}"\n', encoding="utf-8")
+        wl_copy.chmod(0o755)
+        ok_purge = json.loads(self.run_cli("purge", "--json", now=8005, expect_rc=0).stdout)
+        self.assertFalse(ok_purge["partial_wipe"])
+        self.assertEqual(ok_purge["clipboard_clear_status"], "cleared")
+        status_after = json.loads(self.run_cli("status", "--json", now=8006).stdout)
+        self.assertFalse(status_after["last_partial_wipe"])
+        self.assertEqual(status_after["last_error"], "")
+
+    def test_stock_clipboard_plugin_reload_synchronizes_in_memory_history(self) -> None:
+        event_log = self.base / "sync-events.log"
+        # Log both wl-copy and omarchy-shell in one chronological log to verify ordering
+        wl_copy = self.bin_dir / "wl-copy"
+        wl_copy.write_text(
+            f'#!/bin/sh\necho "wl-copy $*" >> "{event_log}"\n',
+            encoding="utf-8",
+        )
+        wl_copy.chmod(0o755)
+
+        omarchy_shell = self.bin_dir / "omarchy-shell"
+        omarchy_shell.write_text(
+            f"""#!/bin/sh
+echo "omarchy-shell $*" >> "{event_log}"
+if [ "$1" = "shell" ] && [ "$2" = "listPlugins" ]; then
+  if [ "${{MOCK_SHELL_OFFLINE:-0}}" = "1" ]; then
+    echo "omarchy-shell is not running" >&2
+    exit 1
+  fi
+  if [ "${{MOCK_CLIPBOARD_ENABLED:-1}}" = "1" ]; then
+    echo '[{{"id":"omarchy.clipboard","enabled":true}}]'
+  else
+    echo '[{{"id":"omarchy.clipboard","enabled":false}}]'
+  fi
+  exit 0
+fi
+if [ "$1" = "shell" ] && [ "$2" = "setPluginEnabled" ] && [ "$3" = "omarchy.clipboard" ]; then
+  if [ "${{MOCK_SYNC_FAIL:-}}" = "$4" ]; then
+    echo "ipc failed on $4" >&2
+    exit 1
+  fi
+  echo "ok"
+  exit 0
+fi
+exit 1
+""",
+            encoding="utf-8",
+        )
+        omarchy_shell.chmod(0o755)
+
+        self.write_history([{"type": "text", "text": "cached-secret"}])
+        res = json.loads(self.run_cli("purge", "--json", now=9000, expect_rc=0).stdout)
+        self.assertEqual(res["history_sync_status"], "reloaded")
+        self.assertFalse(res["partial_wipe"])
+        self.assertEqual(self.read_history(), [])
+
+        events = event_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            events,
+            [
+                "omarchy-shell shell listPlugins",
+                "omarchy-shell shell setPluginEnabled omarchy.clipboard false",
+                "wl-copy --clear",
+                "omarchy-shell shell setPluginEnabled omarchy.clipboard true",
+            ],
+        )
+
+        # If omarchy-shell fails to unload omarchy.clipboard, report partial wipe and exit 1
+        self.write_history([{"type": "text", "text": "still-in-ram"}])
+        res_fail = json.loads(
+            self.run_cli(
+                "purge",
+                "--json",
+                now=9001,
+                expect_rc=1,
+                env_overrides={"MOCK_SYNC_FAIL": "false"},
+            ).stdout
+        )
+        self.assertEqual(res_fail["history_sync_status"], "failed")
+        self.assertTrue(res_fail["partial_wipe"])
+        self.assertIn("unload omarchy.clipboard", res_fail["history_sync_error"])
+
+        # Offline shell or disabled stock plugin succeeds without partial wipe
+        self.write_history(["offline-item"])
+        res_off = json.loads(
+            self.run_cli(
+                "purge",
+                "--json",
+                now=9002,
+                expect_rc=0,
+                env_overrides={"MOCK_SHELL_OFFLINE": "1"},
+            ).stdout
+        )
+        self.assertEqual(res_off["history_sync_status"], "shell_offline")
+        self.assertFalse(res_off["partial_wipe"])
+
+        self.write_history(["disabled-item"])
+        res_dis = json.loads(
+            self.run_cli(
+                "purge",
+                "--json",
+                now=9003,
+                expect_rc=0,
+                env_overrides={"MOCK_CLIPBOARD_ENABLED": "0"},
+            ).stdout
+        )
+        self.assertEqual(res_dis["history_sync_status"], "plugin_disabled")
+        self.assertFalse(res_dis["partial_wipe"])
 
 
 if __name__ == "__main__":
