@@ -7,6 +7,15 @@ import qs.Ui
 
 BarWidget {
   id: root
+    // Financial Times look and feel (Brian, 2026-12-17)
+    readonly property color ftPaper: "#fff1e5"
+    readonly property color ftCard: "#fff7ef"
+    readonly property color ftInk: "#33302e"
+    readonly property color ftMuted: "#66605c"
+    readonly property color ftClaret: "#990f3d"
+    readonly property color ftTeal: "#0d7680"
+    readonly property color ftRule: "#ccc1b7"
+    readonly property string ftSerif: "Georgia"
   moduleName: "sumoward.clipboard-guard"
 
   readonly property string program: decodeURIComponent(Qt.resolvedUrl("omarchy-clipboard-guard").toString().replace(/^file:\/\//, ""))
@@ -194,9 +203,9 @@ BarWidget {
     Rectangle {
       anchors.fill: parent
       radius: Commons.Style.cornerRadius > 0 ? Commons.Style.cornerRadius : 12
-      color: Commons.Color.popups.background || "#181a24"
+      color: root.ftPaper || "#fff1e5"
       border.width: 1
-      border.color: Commons.Style.normalBorderColor || "#2d3245"
+      border.color: root.ftRule || "#ccc1b7"
 
       ColumnLayout {
         id: panelContent
@@ -212,15 +221,15 @@ BarWidget {
             text: root.ephemeralOn ? "󰌾" : (root.autoScrubOn ? "󰒃" : "󰒄")
             font.pixelSize: 16
             color: root.ephemeralOn
-              ? (Commons.Color.accent || "#7aa2f7")
-              : (root.autoScrubOn ? (Commons.Color.accent || "#9ece6a") : (Commons.Color.muted || "#7a829e"))
+              ? (root.ftTeal || "#0d7680")
+              : (root.autoScrubOn ? (root.ftTeal || "#0d7680") : (root.ftMuted || "#66605c"))
           }
 
           Text {
             text: "Clipboard Guard"
             font.pixelSize: 14
             font.bold: true
-            color: Commons.Color.foreground || "#e4e8f5"
+            color: root.ftInk || "#33302e"
             Layout.fillWidth: true
           }
 
@@ -229,8 +238,8 @@ BarWidget {
             implicitWidth: statusBadge.implicitWidth + 14
             implicitHeight: 22
             color: root.ephemeralOn
-              ? (Commons.Style.selectedAccentFill || "#25314d")
-              : (root.autoScrubOn ? (Commons.Style.selectedAccentFill || "#203326") : (Commons.Style.normalFill || "#232635"))
+              ? (root.ftCard || "#fff7ef")
+              : (root.autoScrubOn ? (root.ftCard || "#fff7ef") : (root.ftCard || "#fff7ef"))
 
             Text {
               id: statusBadge
@@ -239,8 +248,8 @@ BarWidget {
               font.pixelSize: 11
               font.bold: true
               color: root.ephemeralOn
-                ? (Commons.Color.accent || "#7aa2f7")
-                : (root.autoScrubOn ? (Commons.Color.accent || "#9ece6a") : (Commons.Color.muted || "#9aa2be"))
+                ? (root.ftTeal || "#0d7680")
+                : (root.autoScrubOn ? (root.ftTeal || "#0d7680") : (root.ftMuted || "#66605c"))
             }
           }
         }
@@ -260,9 +269,9 @@ BarWidget {
               Layout.fillWidth: true
               implicitHeight: 46
               radius: 8
-              color: Commons.Style.normalFill || "#202331"
+              color: root.ftCard || "#fff7ef"
               border.width: 1
-              border.color: Commons.Style.normalBorderColor || "#292e40"
+              border.color: root.ftRule || "#ccc1b7"
 
               ColumnLayout {
                 anchors.centerIn: parent
@@ -273,14 +282,14 @@ BarWidget {
                   text: modelData.value
                   font.pixelSize: 15
                   font.bold: true
-                  color: Commons.Color.foreground || "#e4e8f5"
+                  color: root.ftInk || "#33302e"
                 }
 
                 Text {
                   Layout.alignment: Qt.AlignHCenter
                   text: modelData.label
                   font.pixelSize: 10
-                  color: Commons.Color.muted || "#8a93b0"
+                  color: root.ftMuted || "#66605c"
                 }
               }
             }
@@ -337,13 +346,13 @@ BarWidget {
               text: "Ephemeral Mode"
               font.pixelSize: 12
               font.bold: true
-              color: Commons.Color.foreground || "#e4e8f5"
+              color: root.ftInk || "#33302e"
             }
 
             Text {
               text: "Wipe history on lock, logout, and boot"
               font.pixelSize: 10
-              color: Commons.Color.muted || "#8a93b0"
+              color: root.ftMuted || "#66605c"
             }
           }
 
@@ -353,8 +362,8 @@ BarWidget {
             implicitHeight: 22
             radius: 11
             color: root.ephemeralOn
-              ? (Commons.Color.accent || "#7aa2f7")
-              : (Commons.Style.normalFill || "#2b3042")
+              ? (root.ftTeal || "#0d7680")
+              : (root.ftCard || "#2b3042")
 
             Rectangle {
               width: 16
@@ -362,7 +371,7 @@ BarWidget {
               radius: 8
               anchors.verticalCenter: parent.verticalCenter
               x: root.ephemeralOn ? parent.width - width - 3 : 3
-              color: Commons.Color.background || "#ffffff"
+              color: root.ftPaper || "#fff1e5"
               Behavior on x { NumberAnimation { duration: 120 } }
             }
 
@@ -386,13 +395,13 @@ BarWidget {
               text: "Auto-Scrub Secrets"
               font.pixelSize: 12
               font.bold: true
-              color: Commons.Color.foreground || "#e4e8f5"
+              color: root.ftInk || "#33302e"
             }
 
             Text {
               text: "Expire API keys, PATs, JWTs, PEM & Bearer tokens"
               font.pixelSize: 10
-              color: Commons.Color.muted || "#8a93b0"
+              color: root.ftMuted || "#66605c"
             }
           }
 
@@ -402,8 +411,8 @@ BarWidget {
             implicitHeight: 22
             radius: 11
             color: root.autoScrubOn
-              ? (Commons.Color.accent || "#9ece6a")
-              : (Commons.Style.normalFill || "#2b3042")
+              ? (root.ftTeal || "#0d7680")
+              : (root.ftCard || "#2b3042")
 
             Rectangle {
               width: 16
@@ -411,7 +420,7 @@ BarWidget {
               radius: 8
               anchors.verticalCenter: parent.verticalCenter
               x: root.autoScrubOn ? parent.width - width - 3 : 3
-              color: Commons.Color.background || "#ffffff"
+              color: root.ftPaper || "#fff1e5"
               Behavior on x { NumberAnimation { duration: 120 } }
             }
 
@@ -431,7 +440,7 @@ BarWidget {
             text: "Secret TTL"
             font.pixelSize: 11
             font.bold: true
-            color: Commons.Color.muted || "#8a93b0"
+            color: root.ftMuted || "#66605c"
           }
 
           RowLayout {
@@ -447,12 +456,12 @@ BarWidget {
                 radius: 6
                 readonly property bool selected: root.ttlSeconds === modelData.seconds
                 color: selected
-                  ? (Commons.Color.accent || "#7aa2f7")
-                  : (Commons.Style.normalFill || "#202331")
+                  ? (root.ftTeal || "#0d7680")
+                  : (root.ftCard || "#fff7ef")
                 border.width: 1
                 border.color: selected
-                  ? (Commons.Color.accent || "#7aa2f7")
-                  : (Commons.Style.normalBorderColor || "#2d3245")
+                  ? (root.ftTeal || "#0d7680")
+                  : (root.ftRule || "#ccc1b7")
 
                 Text {
                   anchors.centerIn: parent
@@ -460,8 +469,8 @@ BarWidget {
                   font.pixelSize: 11
                   font.bold: selected
                   color: selected
-                    ? (Commons.Color.background || "#11131c")
-                    : (Commons.Color.foreground || "#cfd6ea")
+                    ? (root.ftPaper || "#11131c")
+                    : (root.ftInk || "#cfd6ea")
                 }
 
                 MouseArea {
@@ -482,16 +491,16 @@ BarWidget {
             Layout.fillWidth: true
             implicitHeight: 34
             radius: 8
-            color: Commons.Style.normalFill || "#232738"
+            color: root.ftCard || "#fff7ef"
             border.width: 1
-            border.color: Commons.Style.normalBorderColor || "#32384e"
+            border.color: root.ftRule || "#ccc1b7"
 
             Text {
               anchors.centerIn: parent
               text: "Scrub Now"
               font.pixelSize: 12
               font.bold: true
-              color: Commons.Color.foreground || "#e4e8f5"
+              color: root.ftInk || "#33302e"
             }
 
             MouseArea {
@@ -512,7 +521,7 @@ BarWidget {
               text: "Wipe Now"
               font.pixelSize: 12
               font.bold: true
-              color: Commons.Color.background || "#15161e"
+              color: root.ftPaper || "#15161e"
             }
 
             MouseArea {
